@@ -381,8 +381,12 @@ tasks:
     desc: Build the binary
     deps: [gen]
     vars:
-      VERSION:
-        sh: git describe --tags --dirty --match "v*" 2>/dev/null || echo "dev"
+      # A git-describe suffix looks like a pre-release and prompts users
+      # to replace the fork with the same upstream version.
+      VERSION: &forkVersion
+        sh: |
+          revision=$(git describe --always --dirty --exclude '*' 2>/dev/null) || { echo dev; exit 0; }
+          echo "v$(cat VERSION)+bitwarden.$revision"
       COMMIT:
         sh: git rev-parse --short HEAD || echo "unknown"
       BUILD_DATE: '{{dateInZone "2006-01-02T15:04:05Z" (now) "UTC"}}'
@@ -400,8 +404,7 @@ tasks:
   install:
     desc: Install the thv binary to GOPATH/bin
     vars:
-      VERSION:
-        sh: git describe --tags --dirty --match "v*" 2>/dev/null || echo "dev"
+      VERSION: *forkVersion
       COMMIT:
         sh: git rev-parse --short HEAD || echo "unknown"
       BUILD_DATE: '{{dateInZone "2006-01-02T15:04:05Z" (now) "UTC"}}'
