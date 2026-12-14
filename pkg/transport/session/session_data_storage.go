@@ -5,6 +5,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -57,6 +58,12 @@ type DataStorage interface {
 	// Returns ErrSessionNotFound if the session does not exist.
 	Load(ctx context.Context, id string) (map[string]string, error)
 
+	// LoadMetadata retrieves session metadata without refreshing its TTL, for
+	// checks (such as ownership) that must not keep a session alive on behalf
+	// of a caller that may be rejected. Returns ErrSessionNotFound if the
+	// session does not exist.
+	LoadMetadata(ctx context.Context, id string) (map[string]string, error)
+
 	// Delete removes session metadata. Not an error if absent.
 	Delete(ctx context.Context, id string) error
 
@@ -79,3 +86,8 @@ func NewLocalSessionDataStorage(ttl time.Duration) (*LocalSessionDataStorage, er
 	go s.cleanupRoutine()
 	return s, nil
 }
+
+// ErrUndecodableSessionData reports a value under the session key prefix that
+// is not session metadata. Other features keep keys under the same prefix, so
+// an ID naming one of them reads a value of another kind.
+var ErrUndecodableSessionData = errors.New("failed to deserialize session metadata")

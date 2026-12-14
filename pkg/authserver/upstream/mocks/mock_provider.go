@@ -140,3 +140,118 @@ func (mr *MockIdleConnectionCloserMockRecorder) CloseIdleConnections() *gomock.C
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseIdleConnections", reflect.TypeOf((*MockIdleConnectionCloser)(nil).CloseIdleConnections))
 }
+
+// MockClientCredentialsUpdater is a mock of ClientCredentialsUpdater interface.
+type MockClientCredentialsUpdater struct {
+	ctrl     *gomock.Controller
+	recorder *MockClientCredentialsUpdaterMockRecorder
+	isgomock struct{}
+}
+
+// MockClientCredentialsUpdaterMockRecorder is the mock recorder for MockClientCredentialsUpdater.
+type MockClientCredentialsUpdaterMockRecorder struct {
+	mock *MockClientCredentialsUpdater
+}
+
+// NewMockClientCredentialsUpdater creates a new mock instance.
+func NewMockClientCredentialsUpdater(ctrl *gomock.Controller) *MockClientCredentialsUpdater {
+	mock := &MockClientCredentialsUpdater{ctrl: ctrl}
+	mock.recorder = &MockClientCredentialsUpdaterMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockClientCredentialsUpdater) EXPECT() *MockClientCredentialsUpdaterMockRecorder {
+	return m.recorder
+}
+
+// UpdateClientCredentials mocks base method.
+func (m *MockClientCredentialsUpdater) UpdateClientCredentials(creds upstream.ClientCredentials) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateClientCredentials", creds)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateClientCredentials indicates an expected call of UpdateClientCredentials.
+func (mr *MockClientCredentialsUpdaterMockRecorder) UpdateClientCredentials(creds any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateClientCredentials", reflect.TypeOf((*MockClientCredentialsUpdater)(nil).UpdateClientCredentials), creds)
+}
+
+// MockResponseIssuerReporter is a mock of ResponseIssuerReporter interface.
+type MockResponseIssuerReporter struct {
+	ctrl     *gomock.Controller
+	recorder *MockResponseIssuerReporterMockRecorder
+	isgomock struct{}
+}
+
+// MockResponseIssuerReporterMockRecorder is the mock recorder for MockResponseIssuerReporter.
+type MockResponseIssuerReporterMockRecorder struct {
+	mock *MockResponseIssuerReporter
+}
+
+// NewMockResponseIssuerReporter creates a new mock instance.
+func NewMockResponseIssuerReporter(ctrl *gomock.Controller) *MockResponseIssuerReporter {
+	mock := &MockResponseIssuerReporter{ctrl: ctrl}
+	mock.recorder = &MockResponseIssuerReporterMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockResponseIssuerReporter) EXPECT() *MockResponseIssuerReporterMockRecorder {
+	return m.recorder
+}
+
+// AuthorizationResponseIssuer mocks base method.
+func (m *MockResponseIssuerReporter) AuthorizationResponseIssuer() (string, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AuthorizationResponseIssuer")
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// AuthorizationResponseIssuer indicates an expected call of AuthorizationResponseIssuer.
+func (mr *MockResponseIssuerReporterMockRecorder) AuthorizationResponseIssuer() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AuthorizationResponseIssuer", reflect.TypeOf((*MockResponseIssuerReporter)(nil).AuthorizationResponseIssuer))
+}
+
+// MockTokenEndpointReporter is a mock of TokenEndpointReporter interface.
+type MockTokenEndpointReporter struct {
+	ctrl     *gomock.Controller
+	recorder *MockTokenEndpointReporterMockRecorder
+	isgomock struct{}
+}
+
+// MockTokenEndpointReporterMockRecorder is the mock recorder for MockTokenEndpointReporter.
+type MockTokenEndpointReporterMockRecorder struct {
+	mock *MockTokenEndpointReporter
+}
+
+// NewMockTokenEndpointReporter creates a new mock instance.
+func NewMockTokenEndpointReporter(ctrl *gomock.Controller) *MockTokenEndpointReporter {
+	mock := &MockTokenEndpointReporter{ctrl: ctrl}
+	mock.recorder = &MockTokenEndpointReporterMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockTokenEndpointReporter) EXPECT() *MockTokenEndpointReporterMockRecorder {
+	return m.recorder
+}
+
+// TokenEndpointURL mocks base method.
+func (m *MockTokenEndpointReporter) TokenEndpointURL() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "TokenEndpointURL")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// TokenEndpointURL indicates an expected call of TokenEndpointURL.
+func (mr *MockTokenEndpointReporterMockRecorder) TokenEndpointURL() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TokenEndpointURL", reflect.TypeOf((*MockTokenEndpointReporter)(nil).TokenEndpointURL))
+}

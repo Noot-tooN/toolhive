@@ -4,11 +4,13 @@
 package handlers
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -16,9 +18,13 @@ import (
 	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive/pkg/auth"
+	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storagemocks "github.com/stacklok/toolhive/pkg/authserver/storage/mocks"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 )
 
@@ -142,38 +148,68 @@ func TestCallbackHandler_UpstreamError_LoopbackLocalhostRedirectsToDynamicPort(t
 
 func TestCallbackHandler_ExchangeCodeFailure(t *testing.T) {
 	t.Parallel()
-	handler, storState, mockUpstream := handlerTestSetup(t)
 
-	// Configure upstream to fail code exchange
-	mockUpstream.exchangeErr = assert.AnError
-	mockUpstream.exchangeResult = nil
-
-	// Store a pending authorization
-	internalState := testInternalState
-	pending := &storage.PendingAuthorization{
-		ClientID:             testAuthClientID,
-		RedirectURI:          testAuthRedirectURI,
-		State:                "client-state",
-		PKCEChallenge:        "challenge123",
-		PKCEMethod:           "S256",
-		Scopes:               []string{"openid"},
-		InternalState:        internalState,
-		SessionID:            "session-exchange-fail",
-		UpstreamProviderName: "test-upstream",
-		CreatedAt:            time.Now(),
+	tests := []struct {
+		name          string
+		exchangeErr   error
+		wantError     string
+		wantInMessage string
+	}{
+		{
+			name:        "generic failure is a server error",
+			exchangeErr: assert.AnError,
+			wantError:   "error=server_error",
+		},
+		{
+			// Another replica sent the user to an optional upstream that this
+			// replica has not resolved yet.
+			name:          "unavailable upstream is temporarily unavailable",
+			exchangeErr:   fmt.Errorf("upstream %q: %w", "test-upstream", upstream.ErrUpstreamUnavailable),
+			wantError:     "error=temporarily_unavailable",
+			wantInMessage: "test-upstream",
+		},
 	}
-	cookie := bindPending(t, storState, internalState, pending)
 
-	req := newCallbackRequest("code=upstream-code&state="+internalState, cookie)
-	rec := httptest.NewRecorder()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, mockUpstream := handlerTestSetup(t)
 
-	handler.CallbackHandler(rec, req)
+			mockUpstream.exchangeErr = tt.exchangeErr
+			mockUpstream.exchangeResult = nil
 
-	// fosite uses 303 See Other for error redirects per RFC 6749
-	assert.Equal(t, http.StatusSeeOther, rec.Code)
-	location := rec.Header().Get("Location")
-	assert.Contains(t, location, "error=server_error")
-	assert.Contains(t, location, "state=client-state")
+			internalState := testInternalState
+			pending := &storage.PendingAuthorization{
+				ClientID:             testAuthClientID,
+				RedirectURI:          testAuthRedirectURI,
+				State:                "client-state",
+				PKCEChallenge:        "challenge123",
+				PKCEMethod:           "S256",
+				Scopes:               []string{"openid"},
+				InternalState:        internalState,
+				SessionID:            "session-exchange-fail",
+				UpstreamProviderName: "test-upstream",
+				CreatedAt:            time.Now(),
+			}
+			cookie := bindPending(t, storState, internalState, pending)
+
+			req := newCallbackRequest("code=upstream-code&state="+internalState, cookie)
+			rec := httptest.NewRecorder()
+
+			handler.CallbackHandler(rec, req)
+
+			// fosite uses 303 See Other for error redirects per RFC 6749
+			assert.Equal(t, http.StatusSeeOther, rec.Code)
+			location := rec.Header().Get("Location")
+			assert.Contains(t, location, tt.wantError)
+			assert.Contains(t, location, "state=client-state")
+			if tt.wantInMessage != "" {
+				redirect, err := url.Parse(location)
+				require.NoError(t, err)
+				assert.Contains(t, redirect.Query().Get("error_description"), tt.wantInMessage)
+			}
+		})
+	}
 }
 
 func TestCallbackHandler_Success(t *testing.T) {
@@ -651,7 +687,7 @@ func TestCallbackHandler_TwoUpstreams_SecondLeg_IssuesCode(t *testing.T) {
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 
 	handler.CallbackHandler(rec, req)
@@ -851,7 +887,7 @@ func TestCallbackHandler_SecondLeg_ReusesChain_DoesNotReRunFilter(t *testing.T) 
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -859,6 +895,23 @@ func TestCallbackHandler_SecondLeg_ReusesChain_DoesNotReRunFilter(t *testing.T) 
 	assert.Contains(t, rec.Header().Get("Location"), "code=")
 	assert.Equal(t, 0, filter.calls, "filter must not be re-run on a subsequent leg")
 	assert.Equal(t, "provider2-code", provider2.capturedCode)
+}
+
+func assertCallbackContextUser(ctx context.Context, t *testing.T, userID string) {
+	t.Helper()
+	got, ok := serveridentity.CanonicalUserFromContext(ctx)
+	require.True(t, ok, "callback storage call must receive the canonical user in context")
+	require.Equal(t, userID, got)
+	_, hasIdentity := auth.IdentityFromContext(ctx)
+	require.False(t, hasIdentity, "canonical callback context must not contain an authenticated identity")
+}
+
+func assertCallbackContextUsers(t *testing.T, contexts []context.Context, userID string) {
+	t.Helper()
+	require.NotEmpty(t, contexts, "expected callback observation")
+	for _, ctx := range contexts {
+		assertCallbackContextUser(ctx, t, userID)
+	}
 }
 
 func TestCallbackHandler_Filter_ReceivesFirstUpstreamIdentity(t *testing.T) {
@@ -870,9 +923,17 @@ func TestCallbackHandler_Filter_ReceivesFirstUpstreamIdentity(t *testing.T) {
 	// would key on. (The real OIDC provider's capture of these claims is covered by
 	// TestOIDCProviderImpl_ExchangeCodeForIdentity/"captures ID token claims…"; this
 	// test covers the callback -> filter propagation.)
+	const (
+		rawSub        = "raw-oidc-sub"
+		mappedSubject = "mapped-upstream-subject"
+	)
 	provider1.providerType = upstream.ProviderTypeOIDC
+	provider1.exchangeResult.Subject = mappedSubject
+	// No refresh token, so the callback runs the refresh-token carry-forward lookup
+	// (GetLatestUpstreamTokensForUser) and the test can check the context at that call.
+	provider1.exchangeResult.Tokens.RefreshToken = ""
 	provider1.exchangeResult.Claims = map[string]any{
-		"sub":    "user-from-provider1",
+		"sub":    rawSub,
 		"email":  "firstleg@example.com",
 		"groups": []any{"engineering", "admins"},
 	}
@@ -904,21 +965,33 @@ func TestCallbackHandler_Filter_ReceivesFirstUpstreamIdentity(t *testing.T) {
 	require.Equal(t, 1, filter.calls, "filter should be consulted once on the first leg")
 
 	// The filter received the first upstream's resolved identity.
-	assert.Equal(t, "user-from-provider1", filter.capturedPrincipal.Subject,
-		"principal.Subject must be the claim-mapped upstream subject")
-	assert.Equal(t, "firstleg@example.com", filter.capturedPrincipal.Email,
-		"principal.Email must come from the first upstream")
+	assert.Equal(t, mappedSubject, filter.capturedPrincipal.GetSubject(),
+		"principal.GetSubject() must be the claim-mapped upstream subject")
+	assert.Equal(t, "First Leg User", filter.capturedPrincipal.GetName(),
+		"principal.GetName() must come from the first upstream")
+	assert.Equal(t, "firstleg@example.com", filter.capturedPrincipal.GetEmail(),
+		"principal.GetEmail() must come from the first upstream")
 	assert.Equal(t, map[string]any{
-		"sub":    "user-from-provider1",
+		"sub":    rawSub,
 		"email":  "firstleg@example.com",
 		"groups": []any{"engineering", "admins"},
-	}, filter.capturedPrincipal.Claims, "principal.Claims must carry the first upstream's claims")
+	}, filter.capturedPrincipal.GetClaims(), "principal.GetClaims() must carry the first upstream's claims")
 
-	// principal.PlatformUserID is the canonical (resolved) ToolHive user: non-empty
-	// and distinct from the raw upstream subject.
-	assert.NotEmpty(t, filter.capturedPrincipal.PlatformUserID, "platform user ID must be populated")
-	assert.NotEqual(t, "user-from-provider1", filter.capturedPrincipal.PlatformUserID,
-		"platform user ID is the canonical ToolHive user, not the raw upstream subject")
+	canonicalUserID := filter.capturedPrincipal.GetCanonicalUserID()
+	assert.NotEmpty(t, canonicalUserID, "canonical user ID must be populated")
+	assert.NotEqual(t, rawSub, mappedSubject, "raw sub and mapped Subject must remain distinct")
+	assert.NotEqual(t, rawSub, canonicalUserID, "canonical user ID must differ from raw sub")
+	assert.NotEqual(t, mappedSubject, canonicalUserID, "canonical user ID must differ from mapped Subject")
+	stored := storState.upstreamTokens[sessionID+":provider-1"]
+	require.NotNil(t, stored)
+	assert.Equal(t, canonicalUserID, stored.UserID)
+	assert.Equal(t, mappedSubject, stored.UpstreamSubject)
+
+	// Verify the canonical user was already present at each callback storage
+	// boundary, not just on the final chain-read context.
+	assertCallbackContextUsers(t, storState.getLatestUpstreamCtx, canonicalUserID)
+	assertCallbackContextUsers(t, storState.storeUpstreamCtx, canonicalUserID)
+	assertCallbackContextUsers(t, storState.getAllUpstreamCtx, canonicalUserID)
 }
 
 func TestCallbackHandler_SubsequentLeg_MissingChain_FailsClosed(t *testing.T) {
@@ -960,7 +1033,7 @@ func TestCallbackHandler_SubsequentLeg_MissingChain_FailsClosed(t *testing.T) {
 		CreatedAt: time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1079,7 +1152,7 @@ func TestCallbackHandler_TwoUpstreams_IdentityFromFirstLeg(t *testing.T) {
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=p2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=p2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 
 	handler.CallbackHandler(rec, req)
@@ -1140,7 +1213,7 @@ func TestCallbackHandler_TwoUpstreams_IdentityMismatch_RejectsChain(t *testing.T
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 
 	handler.CallbackHandler(rec, req)
@@ -1155,6 +1228,109 @@ func TestCallbackHandler_TwoUpstreams_IdentityMismatch_RejectsChain(t *testing.T
 	for key := range storState.upstreamTokens {
 		assert.Failf(t, "upstream tokens should be cleaned up",
 			"found leftover token with key %q", key)
+	}
+}
+
+// TestCallbackHandler_RepeatedFirstUpstreamLeg covers a chain that sends the
+// browser back to the first upstream after its stored token expired and could not
+// be refreshed. That leg carries the user the first leg resolved, so the account
+// that signs in must be linked to that user before its tokens are stored.
+func TestCallbackHandler_RepeatedFirstUpstreamLeg(t *testing.T) {
+	t.Parallel()
+
+	const (
+		carriedUserID = "carried-user-id"
+		sessionID     = "chain-session-repeated-first"
+		state         = "repeated-first-state"
+	)
+	tests := []struct {
+		name            string
+		linkedUserID    string // user linked to provider-1's "user-from-provider1"; empty means unlinked
+		lookupErr       error
+		wantError       string // error= in the client redirect; empty means a code is issued
+		wantAccessToken string // provider-1 access token stored afterwards
+	}{
+		{
+			name:            "same account issues code",
+			linkedUserID:    carriedUserID,
+			wantAccessToken: "provider1-access-token",
+		},
+		{
+			name:            "account linked to another user is denied",
+			linkedUserID:    "other-user-id",
+			wantError:       "access_denied",
+			wantAccessToken: "expired-p1-at",
+		},
+		{
+			name:            "unlinked account is denied",
+			wantError:       "access_denied",
+			wantAccessToken: "expired-p1-at",
+		},
+		{
+			name:            "lookup failure is a server error",
+			linkedUserID:    carriedUserID,
+			lookupErr:       errors.New("storage offline"),
+			wantError:       "server_error",
+			wantAccessToken: "expired-p1-at",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			provider, oauth2Config, stor, storState := baseTestSetup(t,
+				func(c *baseTestSetupConfig) { c.getProviderIdentityErr = tt.lookupErr })
+			_, _, upstreams := multiUpstreamProviders()
+			handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
+			require.NoError(t, err)
+
+			for _, id := range []string{carriedUserID, "other-user-id"} {
+				storState.users[id] = &storage.User{ID: id, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+			}
+			if tt.linkedUserID != "" {
+				storState.providerIdentities["provider-1:user-from-provider1"] = &storage.ProviderIdentity{
+					UserID: tt.linkedUserID, ProviderID: "provider-1", ProviderSubject: "user-from-provider1",
+				}
+			}
+			storState.upstreamTokens[sessionID+":provider-1"] = &storage.UpstreamTokens{
+				ProviderID: "provider-1", AccessToken: "expired-p1-at", ExpiresAt: time.Now().Add(-time.Minute),
+				ClientID: testAuthClientID, UserID: carriedUserID,
+			}
+			storState.upstreamTokens[sessionID+":provider-2"] = &storage.UpstreamTokens{
+				ProviderID: "provider-2", AccessToken: "p2-at", ExpiresAt: time.Now().Add(time.Hour),
+				ClientID: testAuthClientID, UserID: carriedUserID,
+			}
+			cookie := bindPending(t, storState, state, &storage.PendingAuthorization{
+				ClientID:             testAuthClientID,
+				RedirectURI:          testAuthRedirectURI,
+				State:                "client-state",
+				PKCEChallenge:        "challenge",
+				PKCEMethod:           "S256",
+				Scopes:               []string{"openid"},
+				InternalState:        state,
+				UpstreamPKCEVerifier: "repeated-first-verifier-123456789012345678",
+				UpstreamNonce:        "repeated-first-nonce",
+				UpstreamProviderName: "provider-1",
+				SessionID:            sessionID,
+				ChainUpstreams:       []string{"provider-1", "provider-2"},
+				ResolvedUserID:       carriedUserID,
+				ResolvedUserName:     "Carried User",
+				ResolvedUserEmail:    "carried@example.com",
+				CreatedAt:            time.Now(),
+			})
+
+			rec := httptest.NewRecorder()
+			handler.CallbackHandler(rec, newCallbackRequest("code=p1-code&state="+state, cookie))
+
+			require.Equal(t, http.StatusSeeOther, rec.Code)
+			location := rec.Header().Get("Location")
+			if tt.wantError == "" {
+				assert.Contains(t, location, "code=")
+			} else {
+				assert.Contains(t, location, "error="+tt.wantError)
+			}
+			require.Contains(t, storState.upstreamTokens, sessionID+":provider-1")
+			assert.Equal(t, tt.wantAccessToken, storState.upstreamTokens[sessionID+":provider-1"].AccessToken)
+		})
 	}
 }
 
@@ -1224,54 +1400,85 @@ func TestCallbackHandler_TwoUpstreams_FreshSecretsPerLeg(t *testing.T) {
 
 func TestCallbackHandler_TwoUpstreams_AuthorizationURLError_PreservesTokens(t *testing.T) {
 	t.Parallel()
-	handler, storState, _, mockProvider2 := multiUpstreamTestSetup(t)
 
-	// Configure provider-2 to fail when building the authorization URL
-	mockProvider2.authURLErr = errors.New("authorization URL error")
-
-	// Set up a first-leg pending authorization for provider-1.
-	// No pre-existing tokens — the first leg callback stores provider-1 tokens,
-	// then continueChainOrComplete finds provider-2 missing and tries to redirect.
-	sessionID := "chain-session-authurl-err"
-	firstLegState := "authurl-err-first-leg-state"
-	pending := &storage.PendingAuthorization{
-		ClientID:             testAuthClientID,
-		RedirectURI:          testAuthRedirectURI,
-		State:                "client-state-authurl",
-		PKCEChallenge:        "challenge-authurl",
-		PKCEMethod:           "S256",
-		Scopes:               []string{"openid"},
-		InternalState:        firstLegState,
-		UpstreamPKCEVerifier: "authurl-err-verifier-123456789012345678901",
-		UpstreamNonce:        "authurl-err-nonce",
-		UpstreamProviderName: "provider-1",
-		SessionID:            sessionID,
-		CreatedAt:            time.Now(),
+	tests := []struct {
+		name          string
+		authURLErr    error
+		wantError     string
+		wantInMessage string
+	}{
+		{
+			name:       "generic failure is a server error",
+			authURLErr: errors.New("authorization URL error"),
+			wantError:  "error=server_error",
+		},
+		{
+			// An optional upstream whose discovery failed at startup.
+			name:          "unavailable upstream is temporarily unavailable",
+			authURLErr:    fmt.Errorf("upstream %q: %w", "provider-2", upstream.ErrUpstreamUnavailable),
+			wantError:     "error=temporarily_unavailable",
+			wantInMessage: "provider-2",
+		},
 	}
-	cookie := bindPending(t, storState, firstLegState, pending)
 
-	req := newCallbackRequest("code=p1-code&state="+firstLegState, cookie)
-	rec := httptest.NewRecorder()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, _, mockProvider2 := multiUpstreamTestSetup(t)
 
-	handler.CallbackHandler(rec, req)
+			// Configure provider-2 to fail when building the authorization URL
+			mockProvider2.authURLErr = tt.authURLErr
 
-	// Should NOT be a redirect to the next upstream (302) — it should be a fosite
-	// error redirect (303) back to the client with an error.
-	assert.Equal(t, http.StatusSeeOther, rec.Code, "should return fosite error redirect, not upstream redirect")
-	location := rec.Header().Get("Location")
-	assert.Contains(t, location, "error=server_error", "should contain server_error")
-	assert.Contains(t, location, "state=client-state-authurl", "should preserve client state")
+			// Set up a first-leg pending authorization for provider-1.
+			// No pre-existing tokens — the first leg callback stores provider-1 tokens,
+			// then continueChainOrComplete finds provider-2 missing and tries to redirect.
+			sessionID := "chain-session-authurl-err"
+			firstLegState := "authurl-err-first-leg-state"
+			pending := &storage.PendingAuthorization{
+				ClientID:             testAuthClientID,
+				RedirectURI:          testAuthRedirectURI,
+				State:                "client-state-authurl",
+				PKCEChallenge:        "challenge-authurl",
+				PKCEMethod:           "S256",
+				Scopes:               []string{"openid"},
+				InternalState:        firstLegState,
+				UpstreamPKCEVerifier: "authurl-err-verifier-123456789012345678901",
+				UpstreamNonce:        "authurl-err-nonce",
+				UpstreamProviderName: "provider-1",
+				SessionID:            sessionID,
+				CreatedAt:            time.Now(),
+			}
+			cookie := bindPending(t, storState, firstLegState, pending)
 
-	// The completed first leg's credential is preserved — a failure building the NEXT
-	// leg's authorization URL does not invalidate it.
-	assert.Contains(t, storState.upstreamTokens, sessionID+":provider-1",
-		"the first leg's token must survive a next-leg authorization-URL failure")
+			req := newCallbackRequest("code=p1-code&state="+firstLegState, cookie)
+			rec := httptest.NewRecorder()
 
-	// The ephemeral pending authorizations are still cleaned up: the first-leg pending was
-	// deleted on load, and the second-leg pending is deleted on this error path.
-	for state, p := range storState.pendingAuths {
-		assert.Failf(t, "no pending authorizations should remain",
-			"found pending for provider %q with state %q", p.UpstreamProviderName, state)
+			handler.CallbackHandler(rec, req)
+
+			// Should NOT be a redirect to the next upstream (302) — it should be a fosite
+			// error redirect (303) back to the client with an error.
+			assert.Equal(t, http.StatusSeeOther, rec.Code, "should return fosite error redirect, not upstream redirect")
+			location := rec.Header().Get("Location")
+			assert.Contains(t, location, tt.wantError)
+			assert.Contains(t, location, "state=client-state-authurl", "should preserve client state")
+			if tt.wantInMessage != "" {
+				redirect, err := url.Parse(location)
+				require.NoError(t, err)
+				assert.Contains(t, redirect.Query().Get("error_description"), tt.wantInMessage)
+			}
+
+			// The completed first leg's credential is preserved — a failure building the NEXT
+			// leg's authorization URL does not invalidate it.
+			assert.Contains(t, storState.upstreamTokens, sessionID+":provider-1",
+				"the first leg's token must survive a next-leg authorization-URL failure")
+
+			// The ephemeral pending authorizations are still cleaned up: the first-leg pending was
+			// deleted on load, and the second-leg pending is deleted on this error path.
+			for state, p := range storState.pendingAuths {
+				assert.Failf(t, "no pending authorizations should remain",
+					"found pending for provider %q with state %q", p.UpstreamProviderName, state)
+			}
+		})
 	}
 }
 
@@ -1299,8 +1506,8 @@ func TestCallbackHandler_MismatchCleanup_LeavesFilteredOutProvider(t *testing.T)
 	}
 	upstreams := []NamedUpstream{
 		{Name: "provider-1", Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}},
-		{Name: "provider-2", Provider: p2},
-		{Name: "provider-3", Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}},
+		{Name: "provider-2", Provider: p2, CallbackRoute: CallbackPath + "/provider-2"},
+		{Name: "provider-3", Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}, CallbackRoute: CallbackPath + "/provider-3"},
 	}
 	handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
 	require.NoError(t, err)
@@ -1346,7 +1553,7 @@ func TestCallbackHandler_MismatchCleanup_LeavesFilteredOutProvider(t *testing.T)
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1408,7 +1615,7 @@ func TestCallbackHandler_VerifyChainIdentity_StorageFailure_PreservesTokens(t *t
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1506,7 +1713,7 @@ func TestCallbackHandler_StoreUpstreamTokensError_LeavesExistingTokens(t *testin
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1605,7 +1812,7 @@ func TestCallbackHandler_WriteAuthorizationResponseError_OnSatisfiedChain_Preser
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1660,11 +1867,12 @@ func TestCallbackHandler_Cleanup_ContinuesWhenAProviderDeleteFails(t *testing.T)
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
 	assert.Equal(t, http.StatusSeeOther, rec.Code)
+	assertCallbackContextUsers(t, storState.deleteForProviderCtx, "correct-user-id")
 
 	// provider-1's delete failed, so its row is still present...
 	assert.Contains(t, storState.upstreamTokens, sessionID+":provider-1",
@@ -1719,7 +1927,7 @@ func TestCallbackHandler_TwoUpstreams_StorePendingError_PreservesTokens(t *testi
 
 	upstreams := []NamedUpstream{
 		{Name: "provider-1", Provider: mockP1},
-		{Name: "provider-2", Provider: mockP2},
+		{Name: "provider-2", Provider: mockP2, CallbackRoute: CallbackPath + "/provider-2"},
 	}
 	handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
 	require.NoError(t, err)
@@ -1964,23 +2172,12 @@ func TestRoutesIncludeAuthorizeAndCallback(t *testing.T) {
 	}
 }
 
-// TestCallbackHandler_PlacesPlatformUserInContext_OnChainRead verifies that during a
-// subsequent-leg OAuth callback, the chain-consistency read (GetAllUpstreamTokens)
-// runs with the resolved canonical user already in the request context.
-//
-// Why GetAllUpstreamTokens specifically, and not StoreUpstreamTokens: the callback
-// makes several storage calls. StoreUpstreamTokens carries the user in its tokens
-// argument (tokens.UserID), so a user-keyed storage decorator reads the user from
-// there and does not need the context. GetAllUpstreamTokens and DeleteUpstreamTokens
-// take only (ctx, sessionID) — no tokens argument — so the decorator can resolve the
-// user only from ctx. This test pins the contract that the callback places the
-// canonical user (via WithPlatformUser, not a stub Identity) into the context before
-// those context-dependent reads run.
-//
-// The resolved user is carried forward from the first leg (leg1User) and is
-// deliberately different from what provider-2's exchange returns, so the assertion
-// catches the callback using the wrong user rather than merely a self-consistent one.
-func TestCallbackHandler_PlacesPlatformUserInContext_OnChainRead(t *testing.T) {
+// TestCallbackHandler_PlacesCanonicalUserInContext_OnChainRead verifies that during a
+// subsequent-leg OAuth callback, the chain-state reads run with the resolved canonical
+// user already in the request context. These reads cannot obtain a user from token args,
+// so the test checks each storage-call context directly. The first-leg callback test also
+// covers the context on token storage and refresh-token lookup.
+func TestCallbackHandler_PlacesCanonicalUserInContext_OnChainRead(t *testing.T) {
 	t.Parallel()
 	handler, storState, _, _ := multiUpstreamTestSetup(t)
 
@@ -2018,23 +2215,70 @@ func TestCallbackHandler_PlacesPlatformUserInContext_OnChainRead(t *testing.T) {
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
+	holder := &auth.IdentityHolder{}
+	req = req.WithContext(auth.WithIdentityHolder(req.Context(), holder))
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
 	require.Equal(t, http.StatusSeeOther, rec.Code)
 
-	// The callback's chain-consistency check reads GetAllUpstreamTokens; the harness
-	// captured the ctx it ran with. Assert the callback had already placed the
-	// resolved canonical user into that ctx, and that it is the user carried from leg 1.
-	uid, ok := auth.PlatformUserFromContext(storState.getAllUpstreamCtx)
-	require.True(t, ok, "callback must place platform user in ctx before the chain-consistency GetAllUpstreamTokens")
-	require.Equal(t, leg1User, uid)
+	// Both chain-state reads (next-leg lookup and identity verification) must
+	// receive the canonical user at the storage boundary.
+	require.Len(t, storState.getAllUpstreamCtx, 2)
+	assertCallbackContextUsers(t, storState.getAllUpstreamCtx, leg1User)
+	require.Nil(t, holder.Identity, "callback must not publish an identity to the audit holder")
+}
 
-	// The callback must NOT place a stub Identity: a value under the identity key
-	// would read as an authenticated principal to downstream consumers.
-	_, hasIdentity := auth.IdentityFromContext(storState.getAllUpstreamCtx)
-	require.False(t, hasIdentity, "callback must not place an Identity (only a platform user) in ctx")
+func TestCallbackHandler_CanonicalUserContext_ReachesRefresh(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	refresher := storagemocks.NewMockUpstreamTokenRefresher(ctrl)
+	handler, storState, _, _ := multiUpstreamTestSetup(t, WithUpstreamRefresher(refresher))
+
+	sessionID := "callback-refresh-context"
+	expired := &storage.UpstreamTokens{
+		ProviderID:   "provider-2",
+		AccessToken:  "expired-access-token",
+		RefreshToken: "refresh-token",
+		ExpiresAt:    time.Now().Add(-time.Hour),
+		UserID:       "other-provider-user",
+	}
+	storState.upstreamTokens[sessionID+":provider-2"] = expired
+
+	var refreshCtx context.Context
+	refresher.EXPECT().RefreshAndStore(gomock.Any(), sessionID, expired).
+		DoAndReturn(func(ctx context.Context, _ string, _ *storage.UpstreamTokens) (*storage.UpstreamTokens, error) {
+			refreshCtx = ctx
+			return &storage.UpstreamTokens{ProviderID: "provider-2", ExpiresAt: time.Now().Add(time.Hour)}, nil
+		})
+
+	firstLegState := "callback-refresh-context-state"
+	cookie := bindPending(t, storState, firstLegState, &storage.PendingAuthorization{
+		ClientID:             testAuthClientID,
+		RedirectURI:          testAuthRedirectURI,
+		State:                "client-state",
+		PKCEChallenge:        "challenge",
+		PKCEMethod:           "S256",
+		Scopes:               []string{"openid"},
+		InternalState:        firstLegState,
+		UpstreamPKCEVerifier: "refresh-context-verifier-12345678901234",
+		UpstreamNonce:        "refresh-context-nonce",
+		UpstreamProviderName: "provider-1",
+		SessionID:            sessionID,
+		CreatedAt:            time.Now(),
+	})
+
+	req := newCallbackRequest("code=provider1-code&state="+firstLegState, cookie)
+	rec := httptest.NewRecorder()
+	handler.CallbackHandler(rec, req)
+
+	require.Equal(t, http.StatusSeeOther, rec.Code)
+	require.NotNil(t, refreshCtx, "expired provider must be refreshed during chain evaluation")
+	stored := storState.upstreamTokens[sessionID+":provider-1"]
+	require.NotNil(t, stored)
+	assertCallbackContextUser(refreshCtx, t, stored.UserID)
 }
 
 // TestCallbackHandler_UpstreamError_LeavesExistingProviderToken is the regression guard
@@ -2280,7 +2524,7 @@ func TestCallbackHandler_TwoUpstreams_EachLegIsBoundToTheBrowser(t *testing.T) {
 		assert.NotEmpty(t, next.BrowserBindingHash)
 
 		rec2 := httptest.NewRecorder()
-		handler.CallbackHandler(rec2, newCallbackRequest("code=provider2-code&state="+next.InternalState, cookie))
+		handler.CallbackHandler(rec2, newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+next.InternalState, cookie))
 		assert.Equal(t, http.StatusSeeOther, rec2.Code, "body: %s", rec2.Body.String())
 		assert.Equal(t, "provider2-code", provider2.capturedCode)
 	})
@@ -2291,65 +2535,77 @@ func TestCallbackHandler_TwoUpstreams_EachLegIsBoundToTheBrowser(t *testing.T) {
 		_, next := runFirstChainLeg(t, handler, storState)
 
 		rec2 := httptest.NewRecorder()
-		handler.CallbackHandler(rec2, newCallbackRequest("code=provider2-code&state="+next.InternalState))
+		handler.CallbackHandler(rec2, newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+next.InternalState))
 		assert.Equal(t, http.StatusBadRequest, rec2.Code)
 		assert.Empty(t, rec2.Header().Get("Location"))
 		assert.Empty(t, provider2.capturedCode, "provider-2's code must not be exchanged")
 	})
 }
 
-// decoratedClientStorage stands in for a CIMD decorator layered over the base
-// storage: GetClient returns err from the (errAfter+1)-th call on, and Unwrap
-// exposes the base like the real decorators, so storage.Unwrap reaches it.
-type decoratedClientStorage struct {
+// scriptedClientLookup serves client lookups from the embedded storage and
+// returns err from the (okCalls+1)-th call on. It stands in for both the
+// ordinary lookup (the CIMD decorator) and the injected continuation fallback.
+// It deliberately has no Unwrap, so a passing test proves the handler uses its
+// injected fallback rather than discovering decorators.
+type scriptedClientLookup struct {
 	storage.Storage
-	errAfter int
-	err      error
-	calls    int
+	okCalls int
+	err     error
+	calls   int
 }
 
-func (d *decoratedClientStorage) GetClient(ctx context.Context, id string) (fosite.Client, error) {
-	d.calls++
-	if d.calls > d.errAfter {
-		return nil, d.err
+func (s *scriptedClientLookup) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+	s.calls++
+	if s.calls > s.okCalls {
+		return nil, s.err
 	}
-	return d.Storage.GetClient(ctx, id)
+	return s.Storage.GetClient(ctx, id)
 }
-
-func (d *decoratedClientStorage) Unwrap() storage.Storage { return d.Storage }
 
 func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 	t.Parallel()
 
 	rateLimited := fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+	errUnexpectedFallback := errors.New("unexpected fallback call")
+	const never = 1 << 20
 
 	tests := []struct {
-		name          string
-		decoratedErr  error
-		decoratedOK   int // decorated calls that succeed before decoratedErr
-		baseErr       error
-		baseOK        int // base calls that succeed before baseErr
-		wantCode      bool
-		wantBaseCalls int
+		name              string
+		ordinaryErr       error
+		ordinaryOK        int // ordinary calls that succeed before ordinaryErr
+		fallbackErr       error
+		fallbackOK        int // fallback calls that succeed before fallbackErr
+		wantCode          bool
+		wantOrdinaryCalls int
+		wantFallbackCalls int
 	}{
 		{
-			name:          "rate limited falls back to persisted row",
-			decoratedErr:  rateLimited,
-			wantCode:      true,
-			wantBaseCalls: 2,
+			name:              "successful ordinary lookup does not use the fallback",
+			ordinaryOK:        never,
+			wantCode:          true,
+			wantOrdinaryCalls: 2,
 		},
 		{
-			name:          "rate limited and base storage error is an error redirect",
-			decoratedErr:  rateLimited,
-			baseErr:       errors.New("storage unavailable"),
-			baseOK:        1,
-			wantBaseCalls: 2,
+			name:              "rate limited uses the injected fallback",
+			ordinaryErr:       rateLimited,
+			fallbackOK:        never,
+			wantCode:          true,
+			wantOrdinaryCalls: 2,
+			wantFallbackCalls: 2,
 		},
 		{
-			name:          "ordinary error does not consult base storage",
-			decoratedErr:  errors.New("get client unavailable"),
-			decoratedOK:   1,
-			wantBaseCalls: 1,
+			name:              "rate limited and fallback error is an error redirect",
+			ordinaryErr:       rateLimited,
+			fallbackErr:       errors.New("storage unavailable"),
+			fallbackOK:        1,
+			wantOrdinaryCalls: 2,
+			wantFallbackCalls: 2,
+		},
+		{
+			name:              "ordinary error does not use the fallback",
+			ordinaryErr:       errors.New("get client unavailable"),
+			ordinaryOK:        1,
+			wantOrdinaryCalls: 2,
 		},
 	}
 
@@ -2357,11 +2613,7 @@ func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var opts []baseTestSetupOption
-			if tc.baseErr != nil {
-				opts = append(opts, withGetClientErrorAfterCalls(tc.baseOK, tc.baseErr))
-			}
-			provider, oauth2Config, stor, storState := baseTestSetup(t, opts...)
+			provider, oauth2Config, stor, storState := baseTestSetup(t)
 			mockUpstream := &mockIDPProvider{
 				providerType:     upstream.ProviderTypeOAuth2,
 				authorizationURL: "https://idp.example.com/authorize",
@@ -2370,10 +2622,16 @@ func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 					Subject: "user-123",
 				},
 			}
-			decorated := &decoratedClientStorage{Storage: stor, errAfter: tc.decoratedOK, err: tc.decoratedErr}
-			handler, err := NewHandler(provider, oauth2Config, decorated,
+			ordinary := &scriptedClientLookup{Storage: stor, okCalls: tc.ordinaryOK, err: tc.ordinaryErr}
+			fallback := &scriptedClientLookup{
+				Storage: stor,
+				okCalls: tc.fallbackOK,
+				err:     cmp.Or(tc.fallbackErr, errUnexpectedFallback),
+			}
+			handler, err := NewHandler(provider, oauth2Config, ordinary,
 				[]NamedUpstream{{Name: "test-upstream", Provider: mockUpstream}})
 			require.NoError(t, err)
+			handler.continuationFallback = fallback
 
 			internalState := testInternalState
 			cookie := bindPending(t, storState, internalState, &storage.PendingAuthorization{
@@ -2402,7 +2660,188 @@ func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 				assert.Contains(t, location, "error=")
 				assert.NotContains(t, location, "code=")
 			}
-			assert.Equal(t, tc.wantBaseCalls, storState.getClientCalls)
+			assert.Equal(t, tc.wantOrdinaryCalls, ordinary.calls)
+			assert.Equal(t, tc.wantFallbackCalls, fallback.calls)
 		})
 	}
+}
+
+func TestCallbackClient_ErrorIdentity(t *testing.T) {
+	t.Parallel()
+
+	rateLimited := fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+	ordinaryErr := errors.New("ordinary unavailable")
+	fallbackErr := errors.New("fallback unavailable")
+
+	tests := []struct {
+		name         string
+		ordinaryErr  error
+		wantErr      error
+		wantFallback int
+	}{
+		{name: "fallback error keeps identity", ordinaryErr: rateLimited, wantErr: fallbackErr, wantFallback: 1},
+		{name: "ordinary error keeps identity", ordinaryErr: ordinaryErr, wantErr: ordinaryErr},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			provider, cfg, stor, _ := baseTestSetup(t)
+			ordinary := &scriptedClientLookup{Storage: stor, err: tc.ordinaryErr}
+			fallback := &scriptedClientLookup{Storage: stor, err: fallbackErr}
+			h, err := NewHandler(provider, cfg, ordinary, nil)
+			require.NoError(t, err)
+			h.continuationFallback = fallback
+
+			got, err := h.callbackClient(t.Context(), testAuthClientID)
+			assert.Same(t, tc.wantErr, err)
+			assert.Nil(t, got)
+			assert.Equal(t, tc.wantFallback, fallback.calls)
+		})
+	}
+}
+
+// unwrappingRateLimitedStorage mimics a CIMD decorator: ordinary lookups are
+// refused by the fetch limiter and Unwrap exposes the storage below it.
+type unwrappingRateLimitedStorage struct {
+	storage.Storage
+}
+
+func (unwrappingRateLimitedStorage) GetClient(context.Context, string) (fosite.Client, error) {
+	return nil, fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+}
+
+func (s unwrappingRateLimitedStorage) Unwrap() storage.Storage { return s.Storage }
+
+func TestNewHandler_DefaultContinuationFallback(t *testing.T) {
+	t.Parallel()
+
+	base := storage.NewMemoryStorage()
+	t.Cleanup(func() { require.NoError(t, base.Close()) })
+	require.NoError(t, base.RegisterClient(t.Context(), &fosite.DefaultClient{ID: testAuthClientID, Public: true}))
+	admitted, err := storage.NewClientAdmissionStorage(base, nil)
+	require.NoError(t, err)
+
+	h, err := NewHandler(nil, &server.AuthorizationServerConfig{Config: &fosite.Config{}},
+		unwrappingRateLimitedStorage{Storage: admitted}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+
+	assert.Same(t, admitted, h.continuationFallback)
+	got, err := h.callbackClient(t.Context(), testAuthClientID)
+	require.NoError(t, err)
+	assert.Equal(t, testAuthClientID, got.GetID())
+}
+
+func TestCallbackHandler_OnlyFirstUpstreamEstablishesUsers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		upstream  string
+		singleLeg bool
+		// linked seeds a user and an identity link for the upstream's subject.
+		linked bool
+		// wantRefused means the callback ends in access_denied and creates nothing.
+		wantRefused bool
+	}{
+		{name: "later upstream without a resolved user or link is refused", upstream: "provider-2", wantRefused: true},
+		{name: "single-leg later upstream without a resolved user or link is refused",
+			upstream: "provider-2", singleLeg: true, wantRefused: true},
+		{name: "single-leg later upstream with an existing link resolves it",
+			upstream: "provider-2", singleLeg: true, linked: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, _, _ := multiUpstreamTestSetup(t)
+
+			state := "later-upstream-state"
+			pending := &storage.PendingAuthorization{
+				ClientID:             testAuthClientID,
+				RedirectURI:          testAuthRedirectURI,
+				State:                "client-state",
+				PKCEChallenge:        "challenge",
+				PKCEMethod:           "S256",
+				Scopes:               []string{"openid"},
+				InternalState:        state,
+				UpstreamPKCEVerifier: "verifier-123456789012345678901234567890",
+				UpstreamNonce:        "nonce",
+				UpstreamProviderName: tt.upstream,
+				SessionID:            "later-upstream-session",
+				SingleLeg:            tt.singleLeg,
+				CreatedAt:            time.Now(),
+			}
+			wantUsers := 0
+			if tt.linked {
+				// A link an earlier rename or reorder of the first upstream would have left.
+				storState.users["linked-user"] = &storage.User{ID: "linked-user"}
+				storState.providerIdentities[tt.upstream+":user-from-provider2"] = &storage.ProviderIdentity{
+					UserID: "linked-user", ProviderID: tt.upstream, ProviderSubject: "user-from-provider2",
+				}
+				wantUsers = 1
+			}
+			cookie := bindPending(t, storState, state, pending)
+
+			rec := httptest.NewRecorder()
+			handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, tt.upstream, "code=upstream-code&state="+state, cookie))
+
+			assert.Len(t, storState.users, wantUsers, "no user may be created")
+			assert.Len(t, storState.providerIdentities, wantUsers, "no identity link may be created")
+			require.Equal(t, http.StatusSeeOther, rec.Code)
+			location := rec.Header().Get("Location")
+			if tt.wantRefused {
+				assert.Contains(t, location, "error=access_denied")
+				assert.NotContains(t, storState.upstreamTokens, "later-upstream-session:provider-2")
+				return
+			}
+			assert.NotContains(t, location, "error=")
+			assert.Contains(t, location, "code=")
+		})
+	}
+}
+
+func TestCallbackHandler_BindingMismatchIsAccessDenied(t *testing.T) {
+	t.Parallel()
+
+	handler, storState, _, _ := multiUpstreamTestSetup(t)
+	state := "mismatch-state"
+	pending := &storage.PendingAuthorization{
+		ClientID:             testAuthClientID,
+		RedirectURI:          testAuthRedirectURI,
+		State:                "client-state",
+		PKCEChallenge:        "challenge",
+		PKCEMethod:           "S256",
+		Scopes:               []string{"openid"},
+		InternalState:        state,
+		UpstreamPKCEVerifier: "verifier-123456789012345678901234567890",
+		UpstreamNonce:        "nonce",
+		UpstreamProviderName: "provider-2",
+		SessionID:            "mismatch-session",
+		SingleLeg:            true,
+		CreatedAt:            time.Now(),
+	}
+	storState.users["linked-user"] = &storage.User{ID: "linked-user"}
+	linked := &storage.ProviderIdentity{
+		UserID: "linked-user", ProviderID: "provider-2", ProviderSubject: "user-from-provider2",
+		Issuer: "https://old-idp.example.com", SubjectClaim: "sub",
+	}
+	storState.providerIdentities["provider-2:user-from-provider2"] = linked
+	handler.userResolver = NewUserResolver(handler.storage,
+		WithCreateOnlyFor("provider-1"),
+		WithIdentityBinding("provider-2", "https://new-idp.example.com", "sub"),
+	)
+	cookie := bindPending(t, storState, state, pending)
+
+	rec := httptest.NewRecorder()
+	handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, "provider-2", "code=upstream-code&state="+state, cookie))
+
+	require.Equal(t, http.StatusSeeOther, rec.Code)
+	location, err := url.Parse(rec.Header().Get("Location"))
+	require.NoError(t, err)
+	assert.Equal(t, "access_denied", location.Query().Get("error"))
+	assert.Contains(t, location.Query().Get("error_description"), "different issuer or subject claim")
+	assert.NotContains(t, location.Query().Get("error_description"), "cannot create users")
+	assert.Len(t, storState.users, 1, "no user may be created")
+	assert.Same(t, linked, storState.providerIdentities["provider-2:user-from-provider2"], "the row must not be replaced")
 }

@@ -177,6 +177,30 @@ func TestSSEInitializePreservesOwnedEndpointSession(t *testing.T) {
 					}
 				}
 			}
+			// A case variant of a carrier, which a backend may read as a carrier, is
+			// refused like two conflicting carriers, even for the session's owner.
+			variant, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+				base+endpoint+"&SessionID=other", strings.NewReader(body))
+			require.NoError(t, err)
+			variant.Header.Set("Authorization", "owner")
+			resp, err := client.Do(variant)
+			require.NoError(t, err)
+			drainAndClose(t, resp)
+			require.Equal(t, http.StatusNotFound, resp.StatusCode)
+			require.EqualValues(t, 3, posts.Load(), "a case-variant carrier must not reach the backend")
+			// A name that another query parser may read as the carrier is refused even
+			// without the real carrier beside it, rather than treated as sessionless.
+			for _, lookalike := range []string{"=" + key, key + "[]", key + "[0]", "[" + key + "]", key + ".x"} {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+					base+"/custom-message-endpoint?"+lookalike+"="+sid, strings.NewReader(body))
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "foreign")
+				resp, err := client.Do(req)
+				require.NoError(t, err)
+				drainAndClose(t, resp)
+				require.Equal(t, http.StatusNotFound, resp.StatusCode, lookalike)
+				require.EqualValues(t, 3, posts.Load(), "%s must not reach the backend", lookalike)
+			}
 			// Initialization must also use routing metadata from the owned session,
 			// rather than sending a new-session request to the default backend.
 			var routedPosts atomic.Int32

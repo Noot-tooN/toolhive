@@ -1,22 +1,22 @@
 // SPDX-FileCopyrightText: Copyright 2025 Stacklok, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package tokenexchange implements RFC 8693 token exchange and RFC 7523
-// JWT-bearer grants for the authorization server. It validates subject tokens
-// issued by the same authorization server and trusted external JWT assertions,
-// enabling delegated and assertion-based access-token issuance.
 package tokenexchange
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // allowedSignatureAlgorithms lists the signing algorithms accepted during JWT verification.
@@ -29,6 +29,20 @@ var allowedSignatureAlgorithms = []jose.SignatureAlgorithm{
 	jose.RS384,
 	jose.RS512,
 	jose.EdDSA,
+}
+
+// parseSignedJWT parses a compact JWS with the accepted algorithms. It refuses
+// a protected header longer than oauthproto.MaxJWSHeaderLength before go-jose
+// decodes it, since subject tokens and assertions reach this parser before
+// their signature is checked.
+func parseSignedJWT(rawToken string) (*jwt.JSONWebToken, error) {
+	if oauthproto.JWSHeaderTooLong(rawToken) {
+		// The caller answers with a generic error, so name the limit here.
+		slog.Debug("refused JWT whose protected header is too long",
+			"max_header_length", oauthproto.MaxJWSHeaderLength)
+		return nil, fmt.Errorf("protected header exceeds %d characters", oauthproto.MaxJWSHeaderLength)
+	}
+	return jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
 }
 
 // ValidatedClaims holds the verified claims extracted from a subject token.
@@ -105,6 +119,15 @@ type ValidatedClaims struct {
 	AllowedDelegateClients []string
 	// Extra contains all non-standard claims not captured by other fields.
 	Extra map[string]any
+	// Claims holds every verified claim as decoded, registered ones included.
+	// It is shared with the validator's decode result: treat it as read-only
+	// and deep-copy before handing it to code that may modify it.
+	Claims map[string]any
+	// AuthorizationDetails holds the verified authorization_details member
+	// exactly as signed, nil when the token has no such member. Numbers keep
+	// every digit, unlike the decoded copy in Claims. A member that is present
+	// with the value null is the bytes "null", not nil.
+	AuthorizationDetails json.RawMessage
 }
 
 // MayActClaim represents the RFC 8693 §4.4 may_act claim from a subject token.
@@ -174,7 +197,7 @@ func NewSelfIssuedTokenValidator(
 //
 // Returns the validated claims on success, or a descriptive error on failure.
 func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) (*ValidatedClaims, error) {
-	parsedToken, err := jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
+	parsedToken, err := parseSignedJWT(rawToken)
 	if err != nil {
 		return nil, fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
@@ -184,8 +207,13 @@ func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) 
 	// unknown kid is worth an on-demand JWKS refresh. This validator's JWKS
 	// never comes over HTTP — it's this authorization server's own
 	// PublicJWKS() — so there is nothing to refresh.
-	standardClaims, extraClaims, _, err := verifySignature(parsedToken, v.publicJWKS)
+	verified, _, err := verifySignature(parsedToken, v.publicJWKS)
 	if err != nil {
+		return nil, err
+	}
+	standardClaims, extraClaims := verified.standard, verified.extra
+
+	if err := rejectAuthorizationGrantType(parsedToken); err != nil {
 		return nil, err
 	}
 
@@ -231,7 +259,59 @@ func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) 
 		return nil, err
 	}
 
-	return buildValidatedClaims(standardClaims, extraClaims), nil
+	return buildValidatedClaims(verified), nil
+}
+
+// signedByThisServer parses rawToken and returns its claims when the signature
+// verifies against this server's keys and iss equals this server's issuer. It
+// checks nothing else: not exp, aud, sub, typ, id-token shape or may_act. That
+// is enough to trust the token's claims to refuse it, never to accept it, which
+// is why it is separate from Validate.
+func (v *SelfIssuedTokenValidator) signedByThisServer(rawToken string) (*ValidatedClaims, error) {
+	parsedToken, err := parseSignedJWT(rawToken)
+	if err != nil {
+		return nil, fmt.Errorf("token is not a valid JWT: %w", err)
+	}
+	verified, _, err := verifySignature(parsedToken, v.publicJWKS)
+	if err != nil {
+		return nil, err
+	}
+	if verified.standard.Issuer != v.issuer {
+		return nil, fmt.Errorf("token was not issued by this server")
+	}
+	return buildValidatedClaims(verified), nil
+}
+
+// rejectAuthorizationGrantType refuses a token whose JOSE typ header is the
+// ID-JAG or WAG type. It is called from SelfIssuedTokenValidator.Validate and
+// MultiIssuerTokenValidator.validateExternalToken. That covers the
+// token-exchange subject token (MultiIssuerTokenValidator, which hands this
+// server's own tokens to SelfIssuedTokenValidator), the actor token
+// (SelfIssuedTokenValidator only), and the subject token a top-level exchange
+// grant is created from (decideTopLevel, SelfIssuedTokenValidator).
+// It must run only after the signature has verified, so the header is
+// trustworthy, and it is deliberately separate from verifySignature, which
+// ID-JAG and JWT-bearer redemption share and which must keep accepting ID-JAGs.
+//
+// An absent typ, or a typ that is not a string, is accepted, as the pkg/auth
+// token validator does: neither can name an authorization grant type. The one-signature
+// check is defensive; jwt.ParseSigned only accepts compact serialization, which
+// always has exactly one signature.
+//
+// RFC 8725 Section 3.12: validation rules for different token types must be
+// mutually exclusive. An issuer that signs ID-JAGs or WAGs with the same key as
+// its access tokens (a trusted external issuer today, and this authorization
+// server once it issues ID-JAGs) could otherwise have one presented in their
+// place.
+func rejectAuthorizationGrantType(token *jwt.JSONWebToken) error {
+	if len(token.Headers) != 1 {
+		return errors.New("token must contain exactly one JOSE signature")
+	}
+	typ, _ := token.Headers[0].ExtraHeaders[jose.HeaderType].(string)
+	if oauthproto.IsAuthorizationGrantJWT(typ) {
+		return errors.New("token is an authorization grant (ID-JAG or WAG), which is not accepted in place of an access token")
+	}
+	return nil
 }
 
 // verifySignature attempts to verify the JWT signature using the provided public keys.
@@ -254,7 +334,7 @@ func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) 
 func verifySignature(
 	token *jwt.JSONWebToken,
 	publicJWKS *jose.JSONWebKeySet,
-) (jwt.Claims, map[string]any, bool, error) {
+) (verifiedClaims, bool, error) {
 	candidates := publicJWKS.Keys
 	var kidMatched bool
 	if len(token.Headers) > 0 && token.Headers[0].KeyID != "" {
@@ -282,22 +362,37 @@ func verifySignature(
 		}
 		var claims jwt.Claims
 		extra := map[string]any{}
-		err := token.Claims(key, &claims, &extra)
+		// A map, not a struct field: encoding/json matches struct tags without
+		// regard to letter case, so a struct would read "AUTHORIZATION_DETAILS".
+		members := map[string]json.RawMessage{}
+		err := token.Claims(key, &claims, &extra, &members)
 		if err == nil {
-			return claims, extra, kidMatched, nil
+			return verifiedClaims{
+				standard: claims, extra: extra, authorizationDetails: members[authorizationDetailsParam],
+			}, kidMatched, nil
 		}
 		lastErr = err
 	}
 	if lastErr != nil {
-		return jwt.Claims{}, nil, kidMatched, fmt.Errorf("subject token signature verification failed: %w", lastErr)
+		return verifiedClaims{}, kidMatched, fmt.Errorf("subject token signature verification failed: %w", lastErr)
 	}
 	if filtered > 0 {
-		return jwt.Claims{}, nil, kidMatched, fmt.Errorf(
+		return verifiedClaims{}, kidMatched, fmt.Errorf(
 			"subject token signature verification failed: no compatible keys in JWKS "+
 				"(%d key(s) present but all skipped by use/alg filter)",
 			len(candidates))
 	}
-	return jwt.Claims{}, nil, kidMatched, fmt.Errorf("subject token signature verification failed: no keys in JWKS")
+	return verifiedClaims{}, kidMatched, fmt.Errorf("subject token signature verification failed: no keys in JWKS")
+}
+
+// verifiedClaims is the payload of a token whose signature verified, decoded
+// three ways from the same bytes.
+type verifiedClaims struct {
+	standard jwt.Claims
+	extra    map[string]any
+	// authorizationDetails is the raw authorization_details member, nil when
+	// absent.
+	authorizationDetails json.RawMessage
 }
 
 // validateAudience checks that tokenAudience intersects allowedAudiences.
@@ -316,17 +411,17 @@ func validateAudience(tokenAudience jwt.Audience, allowedAudiences []string) err
 	return fmt.Errorf("token audience %v does not match any allowed audience", []string(tokenAudience))
 }
 
-// buildValidatedClaims constructs a ValidatedClaims from standard and extra claims.
-func buildValidatedClaims(
-	standard jwt.Claims,
-	extra map[string]any,
-) *ValidatedClaims {
+// buildValidatedClaims constructs a ValidatedClaims from a verified payload.
+func buildValidatedClaims(verified verifiedClaims) *ValidatedClaims {
+	standard, extra := verified.standard, verified.extra
 	vc := &ValidatedClaims{
-		Subject:  standard.Subject,
-		Issuer:   standard.Issuer,
-		Audience: []string(standard.Audience),
-		JWTID:    standard.ID,
-		Extra:    make(map[string]any),
+		Subject:              standard.Subject,
+		Issuer:               standard.Issuer,
+		Audience:             []string(standard.Audience),
+		JWTID:                standard.ID,
+		Extra:                make(map[string]any),
+		Claims:               extra,
+		AuthorizationDetails: verified.authorizationDetails,
 	}
 
 	if standard.Expiry != nil {
@@ -446,9 +541,10 @@ func assignClaim(vc *ValidatedClaims, key string, val any) {
 // selfIssuer is this authorization server's own issuer identifier. When
 // may_act carries an "iss" member, RFC 8693 §4.4 uses it together with "sub"
 // to identify the actor's namespace; this server only ever grants delegation
-// to its own clients (checkDelegationConsent compares may_act.sub against a
-// ToolHive client ID), so an "iss" naming any other issuer would mean sub is
-// being read out of the wrong namespace. Requiring iss == selfIssuer when
+// to its own actors (checkDelegationConsent compares may_act.sub against the
+// resolved actor: a ToolHive client ID, or the verified SPIFFE ID of a SPIFFE
+// client), so an "iss" naming any other issuer would mean
+// sub is being read out of the wrong namespace. Requiring iss == selfIssuer when
 // present — same fail-closed treatment as a malformed sub — prevents that
 // namespace confusion.
 //

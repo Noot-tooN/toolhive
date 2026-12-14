@@ -13,7 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/secrets/clients"
+	"github.com/stacklok/toolhive/pkg/secrets/clients/bitwarden"
 )
 
 func TestReadBitwardenTokenStdin(t *testing.T) {
@@ -28,9 +28,9 @@ func TestReadBitwardenTokenStdin(t *testing.T) {
 		{name: "LF terminator", input: strings.NewReader("synthetic-token\n"), want: "synthetic-token"},
 		{name: "CRLF terminator", input: strings.NewReader("synthetic-token\r\n"), want: "synthetic-token"},
 		{name: "does not conceal multiple lines", input: strings.NewReader("first\nsecond\n"), want: "first\nsecond"},
-		{name: "maximum size with CRLF", input: strings.NewReader(strings.Repeat("t", clients.BitwardenAccessTokenLimit) + "\r\n"),
-			want: strings.Repeat("t", clients.BitwardenAccessTokenLimit)},
-		{name: "oversized input", input: strings.NewReader(strings.Repeat("t", clients.BitwardenAccessTokenLimit+1)), err: "size limit"},
+		{name: "maximum size with CRLF", input: strings.NewReader(strings.Repeat("t", bitwarden.AccessTokenLimit) + "\r\n"),
+			want: strings.Repeat("t", bitwarden.AccessTokenLimit)},
+		{name: "oversized input", input: strings.NewReader(strings.Repeat("t", bitwarden.AccessTokenLimit+1)), err: "size limit"},
 		{name: "input error is sanitized", input: iotest.ErrReader(errors.New("synthetic-token")), err: "cannot read"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

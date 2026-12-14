@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -116,13 +117,31 @@ type testStorageState struct {
 	// getClientCalls records storage client lookups so route-boundary tests can
 	// prove malformed requests are rejected before any lookup.
 	getClientCalls int
-	// getAllUpstreamCtx and deleteUpstreamCtx capture the context passed to
-	// GetAllUpstreamTokens / DeleteUpstreamTokens, so a test can assert the
-	// callback placed the authenticated identity into the request context before
-	// that storage call runs. Each records only the most recent call; tests that
-	// trigger multiple calls must account for last-write-wins.
-	getAllUpstreamCtx context.Context
-	deleteUpstreamCtx context.Context
+	// clientErr, when set after setup, fails every later client lookup.
+	clientErr error
+	// Capture each context separately so assertions observe the context at the
+	// storage call itself, including methods that may be called more than once.
+	getAllUpstreamCtx    []context.Context
+	getLatestUpstreamCtx []context.Context
+	storeUpstreamCtx     []context.Context
+	casUpstreamCtx       []context.Context
+	deleteUpstreamCtx    []context.Context
+	deleteForProviderCtx []context.Context
+	// afterGetUpstream, when set, runs after every GetUpstreamTokens read so a
+	// test can change the row between a read and the write that follows it.
+	afterGetUpstream func()
+	// afterGetUpstreamCalls maps a 1-based GetUpstreamTokens call number to a
+	// function that runs after that call, like afterGetUpstream.
+	afterGetUpstreamCalls map[int]func()
+	// afterCASCalls maps a 1-based CompareAndSwapUpstreamTokens call number to a
+	// function that runs after that call, so a test can change the row between
+	// a lost swap and the re-read that follows it.
+	afterCASCalls map[int]func()
+	casCalls      int
+	// getUpstreamErrs maps a 1-based GetUpstreamTokens call number to the error
+	// that call returns (ErrExpired still returns the stored row).
+	getUpstreamErrs  map[int]error
+	getUpstreamCalls int
 }
 
 // baseTestSetupOption configures optional behavior overrides for baseTestSetup.
@@ -140,6 +159,14 @@ type baseTestSetupConfig struct {
 	getClientErr               error            // if non-nil, GetClient returns this after getClientErrAfter successful calls
 	getProviderIdentityErr     error            // if non-nil, GetProviderIdentity returns this error
 	getClientErrAfter          int              // number of GetClient calls that succeed before getClientErr kicks in
+	userKeyedUpstreamMocks     bool             // wire GetUpstreamTokens and CompareAndSwapUpstreamTokens
+}
+
+// withUserKeyedUpstreamMocks wires the single-row upstream token read and
+// compare-and-swap expectations, which the carry-forward on user-keyed storage
+// uses. Opt-in so a test can declare its own without being shadowed.
+func withUserKeyedUpstreamMocks() baseTestSetupOption {
+	return func(c *baseTestSetupConfig) { c.userKeyedUpstreamMocks = true }
 }
 
 func withDeletePendingError(err error) baseTestSetupOption {
@@ -278,6 +305,9 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 	// after baseTestSetup returns.
 	stor.EXPECT().GetClient(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, id string) (fosite.Client, error) {
 		storState.getClientCalls++
+		if storState.clientErr != nil {
+			return nil, storState.clientErr
+		}
 		if setupCfg.getClientErr != nil && storState.getClientCalls > setupCfg.getClientErrAfter {
 			return nil, setupCfg.getClientErr
 		}
@@ -467,7 +497,8 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 	// Setup mock expectations for upstream tokens storage.
 	// Keyed by "sessionID:providerName" to support multiple providers per session.
 	stor.EXPECT().StoreUpstreamTokens(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, sessionID, providerName string, tokens *storage.UpstreamTokens) error {
+		func(ctx context.Context, sessionID, providerName string, tokens *storage.UpstreamTokens) error {
+			storState.storeUpstreamCtx = append(storState.storeUpstreamCtx, ctx)
 			if setupCfg.storeUpstreamTokensErr != nil {
 				return setupCfg.storeUpstreamTokensErr
 			}
@@ -477,13 +508,57 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 			return nil
 		}).AnyTimes()
 
+	if setupCfg.userKeyedUpstreamMocks {
+		stor.EXPECT().GetUpstreamTokens(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, sessionID, providerName string) (*storage.UpstreamTokens, error) {
+				storState.getUpstreamCalls++
+				injected := storState.getUpstreamErrs[storState.getUpstreamCalls]
+				row, ok := storState.upstreamTokens[sessionID+":"+providerName]
+				if afterRead := storState.afterGetUpstream; afterRead != nil {
+					defer afterRead()
+				}
+				if afterRead := storState.afterGetUpstreamCalls[storState.getUpstreamCalls]; afterRead != nil {
+					defer afterRead()
+				}
+				if injected != nil && (!errors.Is(injected, storage.ErrExpired) || !ok) {
+					return nil, injected
+				}
+				if !ok {
+					return nil, storage.ErrNotFound
+				}
+				cp := *row
+				return &cp, injected
+			}).AnyTimes()
+
+		// Same contract as the real backends: write only when the stored refresh
+		// token equals expected ("" also matches an absent row).
+		stor.EXPECT().CompareAndSwapUpstreamTokens(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, sessionID, providerName, expected string, tokens *storage.UpstreamTokens) error {
+				storState.casCalls++
+				storState.casUpstreamCtx = append(storState.casUpstreamCtx, ctx)
+				if afterCAS := storState.afterCASCalls[storState.casCalls]; afterCAS != nil {
+					defer afterCAS()
+				}
+				key := sessionID + ":" + providerName
+				current := ""
+				if row, ok := storState.upstreamTokens[key]; ok {
+					current = row.RefreshToken
+				}
+				if current != expected {
+					return storage.ErrConcurrentRefresh
+				}
+				storState.upstreamTokens[key] = tokens
+				return nil
+			}).AnyTimes()
+	}
+
 	stor.EXPECT().DeleteUpstreamTokens(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(ctx context.Context, sessionID string) error {
 			// DeleteUpstreamTokens takes only (ctx, sessionID) — no tokens argument
 			// to carry the user — so a context-keyed storage decorator can resolve
 			// the user only from ctx. Capture the ctx so a test can assert the
-			// callback placed the identity into it before this delete runs.
-			storState.deleteUpstreamCtx = ctx
+			// callback placed the canonical user into it before this delete runs.
+			storState.deleteUpstreamCtx = append(storState.deleteUpstreamCtx, ctx)
 			for key := range storState.upstreamTokens {
 				if len(key) > len(sessionID) && key[:len(sessionID)+1] == sessionID+":" {
 					delete(storState.upstreamTokens, key)
@@ -499,7 +574,7 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 			// resolves the user from ctx exactly as DeleteUpstreamTokens does. Capture
 			// the ctx here too so the callback's per-provider cleanup path is covered by
 			// the same context-placement assertions.
-			storState.deleteUpstreamCtx = ctx
+			storState.deleteForProviderCtx = append(storState.deleteForProviderCtx, ctx)
 			// Mirror the real backends, which reject an empty session or provider rather
 			// than deleting; cleanupUpstreamTokens filters empty names, so this only
 			// fires if a future caller bug lets one through.
@@ -520,8 +595,8 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 			// GetAllUpstreamTokens takes only (ctx, sessionID) — no tokens argument to
 			// carry the user — so a user-keyed storage decorator can resolve the user
 			// only from ctx. Capture the ctx here so a test can assert the callback
-			// placed the identity into it before this read runs.
-			storState.getAllUpstreamCtx = ctx
+			// placed the canonical user into it before this read runs.
+			storState.getAllUpstreamCtx = append(storState.getAllUpstreamCtx, ctx)
 			getAllUpstreamCalls++
 			if setupCfg.getAllUpstreamTokensErr != nil && getAllUpstreamCalls > setupCfg.getAllUpstreamErrAfter {
 				return nil, setupCfg.getAllUpstreamTokensErr
@@ -538,7 +613,8 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 
 	stor.EXPECT().
 		GetLatestUpstreamTokensForUser(gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, userID, providerID string) (*storage.UpstreamTokens, error) {
+		DoAndReturn(func(ctx context.Context, userID, providerID string) (*storage.UpstreamTokens, error) {
+			storState.getLatestUpstreamCtx = append(storState.getLatestUpstreamCtx, ctx)
 			if setupCfg.getLatestUpstreamTokensErr != nil {
 				return nil, setupCfg.getLatestUpstreamTokensErr
 			}
@@ -644,7 +720,7 @@ func multiUpstreamProviders() (*mockIDPProvider, *mockIDPProvider, []NamedUpstre
 
 	upstreams := []NamedUpstream{
 		{Name: "provider-1", Provider: mockProvider1},
-		{Name: "provider-2", Provider: mockProvider2},
+		{Name: "provider-2", Provider: mockProvider2, CallbackRoute: CallbackPath + "/provider-2"},
 	}
 	return mockProvider1, mockProvider2, upstreams
 }
@@ -717,13 +793,52 @@ func bindPending(t *testing.T, storState *testStorageState, state string, pendin
 	return &http.Cookie{Name: browserBindingCookieName(state, testBindingSecure()), Value: binding.value}
 }
 
+// bindConnectPending is bindPending for a connect record, which has no client
+// and so no consent stage.
+func bindConnectPending(
+	t *testing.T, storState *testStorageState, state string, pending *storage.PendingAuthorization,
+) *http.Cookie {
+	t.Helper()
+	cookie := bindPending(t, storState, state, pending)
+	pending.ConsentStage = ""
+	return cookie
+}
+
 // newCallbackRequest builds GET /oauth/callback?<query> carrying cookies.
 func newCallbackRequest(query string, cookies ...*http.Cookie) *http.Request {
-	req := httptest.NewRequest(http.MethodGet, "/oauth/callback?"+query, nil)
+	return newCallbackRequestAt(CallbackPath, query, cookies...)
+}
+
+// newCallbackRequestAt builds GET <route>?<query> carrying cookies.
+func newCallbackRequestAt(route, query string, cookies ...*http.Cookie) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, route+"?"+query, nil)
 	for _, c := range cookies {
 		req.AddCookie(c)
 	}
 	return req
+}
+
+// perUpstreamRoute is the default callback route of the upstream at index i:
+// CallbackPath for the first and CallbackPath+"/{name}" for every later one.
+func perUpstreamRoute(i int, name string) string {
+	if i == 0 {
+		return CallbackPath
+	}
+	return CallbackPath + "/" + name
+}
+
+// newLegCallbackRequest builds the callback request for a leg sent to the
+// upstream named name: GET <route>?<query>, where route is that upstream's
+// callback route on h, the one an honest upstream returns the browser to.
+func newLegCallbackRequest(t *testing.T, h *Handler, name, query string, cookies ...*http.Cookie) *http.Request {
+	t.Helper()
+	for i := range h.upstreams {
+		if h.upstreams[i].Name == name {
+			return newCallbackRequestAt(h.upstreams[i].callbackRoute(), query, cookies...)
+		}
+	}
+	require.Failf(t, "unknown upstream", "no upstream named %q", name)
+	return nil
 }
 
 // bindingCookieFrom returns the browser-binding cookie that a redirect to an

@@ -52,7 +52,10 @@ graph LR
 - **Authentication**: Service account token (`OP_SERVICE_ACCOUNT_TOKEN`)
 - **Capabilities**: Read-only, list
 
-**Implementation**: `pkg/secrets/1password.go`
+**Implementation**: `pkg/secrets/1password.go`, with the SDK client in
+`pkg/secrets/clients`. `pkg/secrets` does not import the SDK: the ToolHive
+binaries blank-import `pkg/secrets/clients`, which registers it. Library
+embedders that need the 1Password provider must add the same import.
 
 ### 3. Environment
 
@@ -71,7 +74,7 @@ graph LR
 - **Capabilities**: Read and list; create, update, and delete secrets in Bitwarden itself
 - **References**: `bws://<UUID>` identifies a secret by its stable ID, not its display name
 
-**Implementation**: `pkg/secrets/bitwarden.go`, `pkg/secrets/clients/bitwarden.go`
+**Implementation**: `pkg/secrets/bitwarden.go`, `pkg/secrets/clients/bitwarden/client.go`
 
 #### Setup and use
 

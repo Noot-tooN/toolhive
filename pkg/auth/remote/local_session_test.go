@@ -68,7 +68,7 @@ func TestHandler_LocalSessionSurvivesRestartAndTokenRotation(t *testing.T) {
 		handler.SetTokenPersister(func(value string, _ time.Time) error {
 			return local.SetSecret(t.Context(), ref, value)
 		})
-		source, err := handler.tryRestoreFromCachedTokens(t.Context(), issuer, nil, nil)
+		source, err := handler.tryRestoreFromCachedTokens(t.Context(), issuer, nil, nil, false)
 		require.NoError(t, err)
 		token, err := source.Token()
 		require.NoError(t, err)

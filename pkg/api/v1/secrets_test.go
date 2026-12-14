@@ -602,3 +602,11 @@ func TestSetupSecretsProvider_BitwardenFailurePreservesConfiguration(t *testing.
 	assert.Equal(t, original, provider.GetConfig().Secrets,
 		"failed Bitwarden validation must not mark local storage configured")
 }
+
+// NewSecretsRoutesWithProvider creates a SecretsRoutes backed by provider
+// instead of the default config provider.
+func NewSecretsRoutesWithProvider(provider config.Provider) *SecretsRoutes {
+	return &SecretsRoutes{
+		configProvider: provider,
+	}
+}

@@ -61,9 +61,9 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
-	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
 
 // dcrFlight coalesces concurrent ResolveCredentials calls that share the
@@ -183,14 +183,14 @@ var authMethodPreference = []string{
 // writes in pkg/auth/discovery).
 //
 // MUST update both converters (resolutionToCredentials and
-// credentialsToResolution in store.go) when adding, renaming, or
+// credentialsToResolution in pkg/auth/dcr/storage_store.go) when adding, renaming, or
 // removing a field here. The two converters are the seam between this
-// dcr-package type and the persisted *storage.DCRCredentials shape; a
+// dcr-package type and the persisted *dcrstore.Credentials shape; a
 // field added here without a paired converter update will silently fail
 // to round-trip across an authserver restart, the exact "parallel types
 // drift" failure mode .claude/rules/go-style.md warns about. The
 // round-trip behaviour is pinned by TestResolutionCredentialsRoundTrip
-// in store_test.go.
+// in pkg/auth/dcr/storage_store_test.go.
 type Resolution struct {
 	// ClientID is the RFC 7591 "client_id" returned by the authorization
 	// server.
@@ -254,6 +254,15 @@ type Resolution struct {
 	// compute age against dcrStaleAgeThreshold and emit a warn log when a
 	// cached registration exceeds the threshold.
 	CreatedAt time.Time
+
+	// Scopes is the RFC 7591 §3.2.1 "scope" granted to the client in the
+	// registration response, if returned by the authorization server. Nil when
+	// omitted by the server (or loaded from a durable CredentialStore that does
+	// not persist registration scopes). Callers running an authorization flow
+	// immediately after DCR can intersect requested scopes with this list so a
+	// server that narrowed registration scopes does not reject /authorize with
+	// invalid_scope.
+	Scopes []string
 }
 
 // Step identifiers for structured error logs emitted by the caller of
@@ -272,6 +281,7 @@ const (
 	dcrStepCacheWrite       = "cache_write"
 	//nolint:gosec // G101: this is a log/error "step" tag, not a credential value.
 	dcrStepExpiredCredential = "expired_credential"
+	dcrStepAuthMethod        = "auth_method_mismatch"
 )
 
 // dcrStepError annotates a resolver error with the phase it was produced
@@ -319,21 +329,28 @@ func newDCRStepError(step, issuer, redirectURI string, err error) *dcrStepError 
 // the upstream authorization server identified by req.DiscoveryURL or
 // req.RegistrationEndpoint, caching the resulting credentials in cache.
 // On cache hit, when cache implements Replacer, the resolver sends one
-// token-endpoint request to confirm the upstream still recognises the cached
-// client (verifyCachedRegistration). When the upstream answers invalid_client,
-// the resolver registers a new client and replaces the cached entry;
-// otherwise, and always when cache does not implement Replacer, it returns
-// the cached resolution without discovery or registration I/O.
+// request to confirm the upstream still recognises the cached client, using
+// the strategy req.RegistrationProbe selects (verifyCachedRegistration): the
+// token endpoint by default, or the authorization endpoint. When the upstream
+// rejects the client, the resolver registers a new client and replaces the
+// cached entry; otherwise, and always when cache does not implement Replacer
+// or req.RegistrationProbe is ProbeNone, it returns the cached resolution
+// without discovery or registration I/O.
 //
-// The probe cannot tell every dropped registration apart from a live one: an
-// upstream that validates the grant before authenticating a public client,
-// or a private_key_jwt client, leaves the cached registration in use. For
-// those, the operator retires the registration with Request.RotationKey.
+// Neither probe can tell every dropped registration apart from a live one.
+// The token-endpoint probe is blind to an upstream that validates the grant
+// before authenticating a public client, and it does not sign for
+// private_key_jwt clients, so it skips them. The authorization-endpoint probe
+// sends no credentials and probes every auth method, but it is blind to an
+// upstream that renders its unknown-client error with 200, a redirect, or a
+// page instead of an RFC 6749 JSON error. For those, the operator retires the
+// registration with Request.RotationKey.
 //
 // The check runs only here, so a registration the upstream drops while the
 // caller keeps using a returned resolution is recovered on the next
-// ResolveCredentials call (for the embedded authserver, its next start), not
-// in place.
+// ResolveCredentials call: for the embedded authserver, its next start or,
+// with DCRUpstreamConfig.RegistrationProbeInterval, its next periodic
+// re-check, which switches the running provider to the result.
 //
 // req.Issuer is *this caller's* logical issuer identifier, NOT the upstream's.
 // It is used to key the cache and to default the redirect URI to
@@ -387,16 +404,14 @@ func ResolveCredentials(
 		Issuer:      req.Issuer,
 		UpstreamID:  upstreamID,
 		RedirectURI: redirectURI,
-		ScopesHash:  storage.ScopesHash(scopes),
+		ScopesHash:  dcrkey.ScopesHash(scopes),
 		RotationKey: req.RotationKey,
 	}
 
 	// Coalesce concurrent cache lookups, cache-hit verifications and
 	// registrations for the same Key — see dcrFlight doc comment. The leader
 	// runs the closure; followers receive the leader's *Resolution result.
-	// The flight key embeds the Key fields with a separator that cannot
-	// appear in any of them (newline is not valid in OAuth scope tokens,
-	// URLs, or hex digests).
+	// The flight key uses length-prefixed components to avoid collisions.
 	//
 	// The cache is read inside the flight, so a flight always verifies or
 	// registers against the row as it stands when the flight starts, never
@@ -423,7 +438,7 @@ func ResolveCredentials(
 				res = nil
 			}
 		}()
-		cached, hit, err := lookupCachedResolution(ctx, cache, key, req.Issuer, redirectURI)
+		cached, hit, err := lookupCachedResolution(ctx, cache, key, req.Issuer, redirectURI, req.Periodic)
 		if err != nil {
 			return nil, newDCRStepError(dcrStepCacheRead, req.Issuer, redirectURI, err)
 		}
@@ -435,19 +450,42 @@ func ResolveCredentials(
 	if err != nil {
 		return nil, err
 	}
-	return resolutionAny.(*Resolution), nil
+	return checkConfiguredAuthMethod(req, redirectURI, resolutionAny.(*Resolution))
+}
+
+// checkConfiguredAuthMethod refuses a resolution whose token endpoint auth
+// method differs from the configured Request.TokenEndpointAuthMethod. The
+// paths inside the flight check the registrations they make, but the result
+// can still carry another method: a cache write returns the row a replica
+// still on an older configuration stored first, and the flight key does not
+// include the method, so a concurrent caller configured differently shares
+// the leader's result. Using such a resolution would reproduce the token
+// endpoint failure the method was configured to avoid. The next resolution,
+// at the next start or periodic recheck, finds the row on a cache hit and
+// replaces it (see revalidateCachedResolution).
+func checkConfiguredAuthMethod(req *Request, redirectURI string, resolution *Resolution) (*Resolution, error) {
+	if req.TokenEndpointAuthMethod == "" || resolution.TokenEndpointAuthMethod == req.TokenEndpointAuthMethod {
+		return resolution, nil
+	}
+	return nil, newDCRStepError(dcrStepAuthMethod, req.Issuer, redirectURI, fmt.Errorf(
+		"client %q uses token_endpoint_auth_method %q, not the configured %q; "+
+			"the next start or registration recheck replaces it",
+		resolution.ClientID, resolution.TokenEndpointAuthMethod, req.TokenEndpointAuthMethod))
 }
 
 // revalidateCachedResolution is the cache-hit body of ResolveCredentials
 // wrapped by the singleflight. It keeps cached unless the upstream rejects
-// the client, in which case it registers a new client and replaces the
-// stale entry with Replacer.ReplaceIfUnchanged so concurrent replicas
-// converge on a single registration. A failed re-registration is returned
-// as an error rather than falling back to cached: the upstream has just said
-// that client no longer exists.
+// the client, or cached was registered with a token endpoint auth method
+// other than the configured Request.TokenEndpointAuthMethod. Either way it
+// registers a new client and replaces the stale entry with
+// Replacer.ReplaceIfUnchanged so concurrent replicas converge on a single
+// registration. A failed re-registration is returned as an error rather than
+// falling back to cached: the upstream has just said that client no longer
+// exists, or the operator has said its auth method does not work.
 //
-// A cache that does not implement Replacer could not act on a rejection, so
-// the upstream is not contacted at all and cached is returned unchecked.
+// A cache that does not implement Replacer could not act on either, so the
+// upstream is not contacted at all: cached is returned unchecked, or an error
+// when its auth method contradicts the configured one.
 func revalidateCachedResolution(
 	ctx context.Context,
 	req *Request,
@@ -457,16 +495,38 @@ func revalidateCachedResolution(
 	cache CredentialStore,
 	cached *Resolution,
 ) (*Resolution, error) {
+	methodMismatch := req.TokenEndpointAuthMethod != "" &&
+		cached.TokenEndpointAuthMethod != req.TokenEndpointAuthMethod
 	replacer, ok := cache.(Replacer)
 	if !ok {
+		if methodMismatch {
+			return nil, newDCRStepError(dcrStepCacheRead, req.Issuer, redirectURI, fmt.Errorf(
+				"cached client %q uses token_endpoint_auth_method %q, not the configured %q, and the "+
+					"credential store cannot replace it; change the rotation key to register a new client",
+				cached.ClientID, cached.TokenEndpointAuthMethod, req.TokenEndpointAuthMethod))
+		}
 		return cached, nil
 	}
 
-	status, reason := verifyCachedRegistration(ctx, req, cached)
-	if status == registrationUnverified {
-		logUnverifiedRegistration(ctx, req, key, redirectURI, cached, reason)
+	if methodMismatch {
+		//nolint:gosec // G706: client_id is public metadata per RFC 7591.
+		slog.Warn("dcr: cached client registration uses another token endpoint auth method; registering a new client",
+			"local_issuer", req.Issuer,
+			"upstream_id", key.UpstreamID,
+			"redirect_uri", redirectURI,
+			"rotation_key", key.RotationKey,
+			"client_id", cached.ClientID,
+			"token_endpoint_auth_method", cached.TokenEndpointAuthMethod,
+			"configured_token_endpoint_auth_method", req.TokenEndpointAuthMethod,
+		)
+		return replaceCachedRegistration(ctx, req, redirectURI, scopes, key, replacer, cached)
 	}
-	if status != registrationRejected {
+
+	result, reason := verifyCachedRegistration(ctx, req, cached)
+	if result.Status == ClientProbeUnverified {
+		logUnverifiedRegistration(ctx, req, key, redirectURI, cached, result, reason)
+	}
+	if result.Status != ClientProbeRejected {
 		return cached, nil
 	}
 
@@ -476,8 +536,24 @@ func revalidateCachedResolution(
 		"upstream_id", key.UpstreamID,
 		"redirect_uri", redirectURI,
 		"rotation_key", key.RotationKey,
+		"registration_probe", string(req.RegistrationProbe.effective()),
 		"client_id", cached.ClientID,
 	)
+	return replaceCachedRegistration(ctx, req, redirectURI, scopes, key, replacer, cached)
+}
+
+// replaceCachedRegistration registers a new client for key and swaps it in
+// for cached with Replacer.ReplaceIfUnchanged, so concurrent replicas
+// converge on one registration.
+func replaceCachedRegistration(
+	ctx context.Context,
+	req *Request,
+	redirectURI string,
+	scopes []string,
+	key Key,
+	replacer Replacer,
+	cached *Resolution,
+) (*Resolution, error) {
 	resolution, err := registerClient(ctx, req, redirectURI, scopes)
 	if err != nil {
 		return nil, err
@@ -489,8 +565,8 @@ func revalidateCachedResolution(
 	}
 	if authoritative.ClientID == cached.ClientID {
 		// A concurrent rewrite of the same row won the compare-and-set and
-		// left the rejected client in place; using it would only reproduce
-		// the upstream's invalid_client.
+		// left the retired client in place; using it would only reproduce
+		// the failure that retired it.
 		return nil, newDCRStepError(dcrStepCacheWrite, req.Issuer, redirectURI,
 			errors.New("cache replace: the rejected registration is still stored"))
 	}
@@ -498,11 +574,11 @@ func revalidateCachedResolution(
 }
 
 // logUnverifiedRegistration records why a cached registration is used
-// without the upstream having confirmed it. A private_key_jwt client is
-// never probed, so it logs at Debug on every resolve; any other reason is
-// unexpected and logs at Warn.
+// without the upstream having confirmed it. The token-endpoint probe skips
+// private_key_jwt clients and ProbeNone asks for no probe, so those log at
+// Debug on every resolve; any other reason is unexpected and logs at Warn.
 func logUnverifiedRegistration(
-	ctx context.Context, req *Request, key Key, redirectURI string, cached *Resolution, reason error,
+	ctx context.Context, req *Request, key Key, redirectURI string, cached *Resolution, result ClientProbeResult, reason error,
 ) {
 	level := slog.LevelWarn
 	attrs := []any{
@@ -510,13 +586,14 @@ func logUnverifiedRegistration(
 		"upstream_id", key.UpstreamID,
 		"redirect_uri", redirectURI,
 		"rotation_key", key.RotationKey,
+		"registration_probe", string(req.RegistrationProbe.effective()),
 		"client_id", cached.ClientID,
 		"token_endpoint_auth_method", cached.TokenEndpointAuthMethod,
 	}
-	if errors.Is(reason, errProbeUnsupportedAuthMethod) {
+	if errors.Is(reason, errProbeUnsupportedAuthMethod) || errors.Is(reason, errProbeDisabled) {
 		level = slog.LevelDebug
 	} else {
-		attrs = append(attrs, probeErrorAttrs(reason)...)
+		attrs = append(attrs, probeErrorAttrs(result, reason)...)
 	}
 	//nolint:gosec // G706: client_id is public metadata per RFC 7591.
 	slog.Log(ctx, level, "dcr: cached registration not verified; using it as-is", attrs...)
@@ -568,9 +645,11 @@ func registerClient(
 	redirectURI string,
 	scopes []string,
 ) (*Resolution, error) {
-	// Endpoint resolution: discover metadata when configured, otherwise use
-	// the caller-supplied RegistrationEndpoint directly. The upstream's
-	// expected issuer is recovered from req.DiscoveryURL inside the helper.
+	// Endpoint resolution: discover metadata when DiscoveryURL is set, and
+	// register at the caller-supplied RegistrationEndpoint when that is set,
+	// with or without discovery (see resolveDCREndpoints for the three
+	// shapes). The upstream's expected issuer is recovered from
+	// req.DiscoveryURL inside the helper.
 	// req.Issuer here is *this caller's* issuer — correct for cache keying
 	// and redirect URI defaulting, but it must not be used for RFC 8414
 	// §3.3 metadata verification (which is the upstream's concern).
@@ -582,16 +661,17 @@ func registerClient(
 		return nil, newDCRStepError(dcrStepMetadata, req.Issuer, redirectURI, err)
 	}
 
-	// Token-endpoint auth method: intersect server support with our
-	// preference order; default to client_secret_basic if the server does
-	// not advertise the field at all. When the caller declared the
-	// registration is for a public PKCE client (CLI flow), force
-	// token_endpoint_auth_method=none while still enforcing the S256
-	// PKCE gate.
+	// Token-endpoint auth method: the caller's configured method when set,
+	// otherwise intersect server support with our preference order; default
+	// to client_secret_basic if the server does not advertise the field at
+	// all. When the caller declared the registration is for a public PKCE
+	// client (CLI flow), force token_endpoint_auth_method=none while still
+	// enforcing the S256 PKCE gate.
 	authMethod, err := selectTokenEndpointAuthMethod(
 		endpoints.tokenEndpointAuthMethodsSupported,
 		endpoints.codeChallengeMethodsSupported,
 		req.PublicClient,
+		req.TokenEndpointAuthMethod,
 	)
 	if err != nil {
 		return nil, newDCRStepError(dcrStepSelectAuthMethod, req.Issuer, redirectURI, err)
@@ -606,7 +686,17 @@ func registerClient(
 		return nil, newDCRStepError(dcrStepRegister, req.Issuer, redirectURI, err)
 	}
 
-	return buildResolution(response, endpoints, authMethod, redirectURI), nil
+	resolution := buildResolution(response, endpoints, authMethod, redirectURI)
+	if req.TokenEndpointAuthMethod != "" && resolution.TokenEndpointAuthMethod != req.TokenEndpointAuthMethod {
+		// RFC 7591 §3.2.1 lets the upstream replace requested metadata. The
+		// method was configured because the upstream's own choice does not
+		// work, so a registration the upstream changed is refused rather
+		// than used.
+		return nil, newDCRStepError(dcrStepRegister, req.Issuer, redirectURI, fmt.Errorf(
+			"upstream registered client %q with token_endpoint_auth_method %q, not the configured %q",
+			resolution.ClientID, resolution.TokenEndpointAuthMethod, req.TokenEndpointAuthMethod))
+	}
+	return resolution, nil
 }
 
 // checkAuthoritativeResolution vets the durable value a cache write returned
@@ -620,7 +710,7 @@ func checkAuthoritativeResolution(
 	// The authoritative row can be a concurrent claimant's stable-but-expired
 	// registration: when both the existing stored row and this replica's
 	// fresh registration are already expired, dcrClaimOrReturnWinner
-	// (pkg/authserver/storage/redis.go) deliberately returns the existing
+	// (pkg/authserver/storage/redisstore/redis.go) deliberately returns the existing
 	// row without error rather than retrying forever. That's the right call
 	// at the storage layer, but "expired means unusable" is DCR policy, not
 	// storage policy, so it belongs here: treat an already-expired
@@ -714,7 +804,7 @@ func LogStepError(upstreamName string, err error) {
 // Scope: the regex matches http://, https://, redis://, and rediss://
 // schemes (case-insensitively per RFC 3986 §3.1). The redis schemes are
 // included because the embedded-authserver DCR path persists through
-// pkg/authserver/storage/redis.go and a redis-go error chain on the
+// pkg/authserver/storage/redisstore/redis.go and a redis-go error chain on the
 // Get/Put critical path can embed a sentinel/cluster URL with
 // credentials. Other schemes (file://, postgres://, smtp://, raw
 // host:port) are NOT sanitised; if a future call site flows error
@@ -813,8 +903,11 @@ func validateResolveInputs(
 	if req.DiscoveryURL == "" && req.RegistrationEndpoint == "" {
 		return fmt.Errorf("dcr: request must set either discovery_url or registration_endpoint")
 	}
-	if req.DiscoveryURL != "" && req.RegistrationEndpoint != "" {
-		return fmt.Errorf("dcr: discovery_url and registration_endpoint are mutually exclusive")
+	if err := req.RegistrationProbe.Validate(); err != nil {
+		return fmt.Errorf("dcr: %w", err)
+	}
+	if err := validateConfiguredAuthMethod(req.TokenEndpointAuthMethod, req.PublicClient); err != nil {
+		return err
 	}
 	if cache == nil {
 		return fmt.Errorf("dcr: credential store is required")
@@ -848,6 +941,7 @@ func lookupCachedResolution(
 	cache CredentialStore,
 	key Key,
 	localIssuer, redirectURI string,
+	periodic bool,
 ) (*Resolution, bool, error) {
 	cached, ok, err := cache.Get(ctx, key)
 	if err != nil {
@@ -882,8 +976,14 @@ func lookupCachedResolution(
 	)
 
 	if age > dcrStaleAgeThreshold {
+		// The warning depends only on configuration and stored state, so a
+		// periodic re-check repeats it at Debug rather than every interval.
+		level := slog.LevelWarn
+		if periodic {
+			level = slog.LevelDebug
+		}
 		//nolint:gosec // G706: client_id is public metadata per RFC 7591.
-		slog.Warn(
+		slog.Log(ctx, level,
 			"dcr: cached registration exceeds staleness threshold; "+
 				"to rotate it, change dcrConfig.rotationKey and restart",
 			"local_issuer", localIssuer,
@@ -1029,6 +1129,7 @@ func buildResolution(
 		ClientIDIssuedAt:        epochSecondsToTime(response.ClientIDIssuedAt),
 		ClientSecretExpiresAt:   epochSecondsToTime(derefInt64(response.ClientSecretExpiresAt)),
 		CreatedAt:               time.Now(),
+		Scopes:                  slices.Clone([]string(response.Scopes)),
 	}
 }
 
@@ -1082,15 +1183,15 @@ type dcrEndpoints struct {
 
 // resolveDCREndpoints produces the endpoint bundle from req.
 //
-// Two branches, in priority order:
+// Three shapes:
 //
-//  1. req.RegistrationEndpoint set — use it directly and skip discovery
+//  1. Only req.RegistrationEndpoint set — use it directly and skip discovery
 //     entirely. Server-capability fields (token_endpoint_auth_methods_supported,
-//     scopes_supported) are unavailable on this branch; the caller is
+//     scopes_supported) are unavailable in this shape; the caller is
 //     expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
 //     explicit Scopes list. Auth method falls back to the
 //     selectTokenEndpointAuthMethod default.
-//  2. req.DiscoveryURL set — fetch the exact document the operator
+//  2. Only req.DiscoveryURL set — fetch the exact document the operator
 //     configured (bypassing the well-known path fallback). RFC 8414 §3.3
 //     requires the metadata's "issuer" field to match the authorization
 //     server's issuer identifier; that identifier is the upstream's, not
@@ -1098,15 +1199,21 @@ type dcrEndpoints struct {
 //     deriveExpectedIssuerFromDiscoveryURL rather than reusing
 //     req.Issuer (which names this caller and is used elsewhere in
 //     ResolveCredentials for redirect URI defaulting and cache keying).
+//  3. Both set — the discovery fetch of shape 2 supplies the authorization
+//     and token endpoints and the advertised capabilities, and the configured
+//     req.RegistrationEndpoint replaces whatever registration_endpoint the
+//     document names (or omits). Explicit caller configuration wins over
+//     discovery, as in applyExplicitEndpointOverrides. The configured endpoint
+//     is validated before the fetch, so a bad one costs no network call.
 //
-// validateResolveInputs enforces that exactly one of the two is set, so
-// this function does not re-check the both-empty case.
+// validateResolveInputs refuses a request with neither set, so this function
+// does not re-check that case.
 //
-// When metadata is returned but omits registration_endpoint, the resolver
-// synthesises {origin}/register — a convention used by nanobot and Hydra
-// for providers that ship DCR without advertising it in discovery. Origin
-// is taken from the upstream issuer, not this caller's issuer, so the
-// synthesised endpoint lands at the upstream.
+// When metadata is returned but omits registration_endpoint and the caller
+// configured none, the resolver synthesises {origin}/register — a convention
+// used by nanobot and Hydra for providers that ship DCR without advertising
+// it in discovery. Origin is taken from the upstream issuer, not this
+// caller's issuer, so the synthesised endpoint lands at the upstream.
 func resolveDCREndpoints(
 	ctx context.Context,
 	req *Request,
@@ -1117,10 +1224,12 @@ func resolveDCREndpoints(
 		if err := validateUpstreamEndpointURL(req.RegistrationEndpoint, "registration_endpoint"); err != nil {
 			return nil, fmt.Errorf("dcr: %w", err)
 		}
-		return &dcrEndpoints{
-			registrationEndpoint:          req.RegistrationEndpoint,
-			codeChallengeMethodsSupported: req.CodeChallengeMethodsSupported,
-		}, nil
+		if req.DiscoveryURL == "" {
+			return &dcrEndpoints{
+				registrationEndpoint:          req.RegistrationEndpoint,
+				codeChallengeMethodsSupported: req.CodeChallengeMethodsSupported,
+			}, nil
+		}
 	}
 
 	upstreamIssuer, err := deriveExpectedIssuerFromDiscoveryURL(req.DiscoveryURL)
@@ -1159,7 +1268,7 @@ func resolveDCREndpoints(
 	discoveryClient.CheckRedirect = networking.SameHostRedirectPolicy()
 
 	metadata, err := oauthproto.FetchAuthorizationServerMetadataFromURL(ctx, req.DiscoveryURL, upstreamIssuer, discoveryClient)
-	return endpointsFromMetadata(metadata, err, upstreamIssuer)
+	return endpointsFromMetadata(metadata, err, upstreamIssuer, req.RegistrationEndpoint)
 }
 
 // resolveUpstreamKeyIdentity returns the stable identifier for the upstream
@@ -1169,36 +1278,40 @@ func resolveDCREndpoints(
 // single embedded authserver — so they receive distinct dynamically-
 // registered clients instead of colliding on one cache entry (issue #5823).
 //
-// The identity source mirrors resolveDCREndpoints' own branch order so the
-// key names the exact server the client registers against:
+// The identity source follows resolveDCREndpoints' three shapes so the key
+// names the exact server the client registers against:
 //
-//   - RegistrationEndpoint set: the registration endpoint URL itself.
-//   - DiscoveryURL set: the upstream issuer recovered from the discovery URL
-//     via deriveExpectedIssuerFromDiscoveryURL — the same value used for
+//   - RegistrationEndpoint set: the registration endpoint URL itself, also
+//     when DiscoveryURL is set alongside it, because the configured endpoint
+//     is the one the client registers against (see resolveDCREndpoints).
+//   - Only DiscoveryURL set: the upstream issuer recovered from the discovery
+//     URL via deriveExpectedIssuerFromDiscoveryURL — the same value used for
 //     RFC 8414 §3.3 metadata verification.
 //
-// validateResolveInputs guarantees exactly one of the two is set, so the
-// final return is only reached on the DiscoveryURL branch. The derivation is
-// pure URL parsing (no network I/O), so computing it before the cache lookup
-// keeps the cache-hit path free of I/O; a malformed DiscoveryURL that fails
-// here could never have produced a stored entry to hit anyway, because a
-// successful registration requires the same derivation to succeed first.
+// validateResolveInputs guarantees at least one of the two is set, so the
+// final return is only reached in the DiscoveryURL-only shape. The
+// derivation is pure URL parsing (no network I/O), so computing it before
+// the cache lookup keeps the cache-hit path free of I/O; a malformed
+// DiscoveryURL that fails here could never have produced a stored entry to
+// hit anyway, because a successful registration requires the same
+// derivation to succeed first.
 //
-// Residual limitation: on the DiscoveryURL branch the identity is the derived
-// upstream *issuer*, not the discovery URL. For a custom (non-well-known)
-// discovery URL, deriveExpectedIssuerFromDiscoveryURL falls back to the bare
-// origin and discards the path, so two upstreams on the same host with
-// distinct custom metadata paths, the same scopes, and both declaring that
-// origin as their metadata "issuer" derive the same UpstreamID and still
-// collide. This is intentional: UpstreamID names the authorization server
-// (aligned with the RFC 8414 §3.3 issuer used for metadata verification), so
-// two configs that resolve to the same issuer are the same AS and correctly
-// share one registration. The collision is therefore confined to the
-// nonstandard case where a single issuer serves distinct registration
-// endpoints under custom (non-well-known) discovery paths: both upstreams
-// resolve to that one issuer, so their UpstreamIDs match. Upstreams that
-// resolve to different issuers derive different UpstreamIDs and never collide
-// — the key itself keeps them apart, independent of §3.3 verification.
+// Residual limitation: in the DiscoveryURL-only shape the identity is the
+// derived upstream *issuer*, not the discovery URL. For a custom
+// (non-well-known) discovery URL, deriveExpectedIssuerFromDiscoveryURL falls
+// back to the bare origin and discards the path, so two upstreams on the same
+// host with distinct custom metadata paths, the same scopes, and both
+// declaring that origin as their metadata "issuer" derive the same UpstreamID
+// and still collide. This is intentional: UpstreamID names the authorization
+// server (aligned with the RFC 8414 §3.3 issuer used for metadata
+// verification), so two configs that resolve to the same issuer are the same
+// AS and correctly share one registration. The collision is therefore
+// confined to the nonstandard case where a single issuer serves distinct
+// registration endpoints under custom (non-well-known) discovery paths: both
+// upstreams resolve to that one issuer, so their UpstreamIDs match. Upstreams
+// that resolve to different issuers derive different UpstreamIDs and never
+// collide — the key itself keeps them apart, independent of §3.3
+// verification.
 func resolveUpstreamKeyIdentity(req *Request) (string, error) {
 	if req.RegistrationEndpoint != "" {
 		return req.RegistrationEndpoint, nil
@@ -1265,11 +1378,10 @@ func deriveExpectedIssuerFromDiscoveryURL(discoveryURL string) (string, error) {
 	//      issuer https://host/v1/mcp.
 	//   2. A trailing slash with no tenant, e.g.
 	//      /.well-known/oauth-authorization-server/ — TrimPrefix leaves
-	//      a stray "/", which would yield a spurious issuer
-	//      "https://host/" that fails the §3.3 byte-equality check
-	//      against the upstream's declared "https://host". Normalise
-	//      that stray "/" back to empty so case (2.2) and the bare
-	//      suffix case derive the same origin issuer.
+	//      a stray "/", which would yield an issuer "https://host/".
+	//      The §3.3 check tolerates a trailing "/" on an origin-only
+	//      issuer, but normalise it back to empty anyway so case (2.2)
+	//      and the bare suffix case derive the same origin issuer.
 	case strings.HasPrefix(u.Path, oauthSuffix+"/"):
 		u.Path = strings.TrimPrefix(u.Path, oauthSuffix)
 		if u.Path == "/" {
@@ -1293,6 +1405,14 @@ func deriveExpectedIssuerFromDiscoveryURL(discoveryURL string) (string, error) {
 // into a dcrEndpoints bundle. Handles the ErrRegistrationEndpointMissing
 // sentinel by synthesising {origin}/register.
 //
+// configuredRegistrationEndpoint, when non-empty, is the caller's
+// RegistrationEndpoint (already validated by resolveDCREndpoints). It
+// replaces the document's registration_endpoint, which is then neither
+// validated nor synthesised, and the registration endpoint is not treated as
+// server-supplied: the caller named it, so its policy follows
+// Request.ServerSuppliedEndpoints alone, as on the RegistrationEndpoint-only
+// branch.
+//
 // authorization_endpoint and token_endpoint are validated for HTTPS / well-
 // formedness before being copied into the bundle. A self-consistent metadata
 // document — possible if TLS to the metadata host is compromised, or if the
@@ -1311,6 +1431,7 @@ func endpointsFromMetadata(
 	metadata *oauthproto.AuthorizationServerMetadata,
 	fetchErr error,
 	upstreamIssuer string,
+	configuredRegistrationEndpoint string,
 ) (*dcrEndpoints, error) {
 	if fetchErr != nil && !errors.Is(fetchErr, oauthproto.ErrRegistrationEndpointMissing) {
 		return nil, fmt.Errorf("discover authorization server metadata: %w", fetchErr)
@@ -1326,6 +1447,18 @@ func endpointsFromMetadata(
 	}
 	if err := validateUpstreamEndpointURL(metadata.TokenEndpoint, "token_endpoint"); err != nil {
 		return nil, fmt.Errorf("dcr: discovered %w", err)
+	}
+
+	endpoints := dcrEndpoints{
+		authorizationEndpoint:             metadata.AuthorizationEndpoint,
+		tokenEndpoint:                     metadata.TokenEndpoint,
+		tokenEndpointAuthMethodsSupported: metadata.TokenEndpointAuthMethodsSupported,
+		scopesSupported:                   metadata.ScopesSupported,
+		codeChallengeMethodsSupported:     metadata.CodeChallengeMethodsSupported,
+	}
+	if configuredRegistrationEndpoint != "" {
+		endpoints.registrationEndpoint = configuredRegistrationEndpoint
+		return &endpoints, nil
 	}
 
 	registrationEndpoint := metadata.RegistrationEndpoint
@@ -1348,21 +1481,15 @@ func endpointsFromMetadata(
 		return nil, fmt.Errorf("dcr: discovered %w", err)
 	}
 
-	return &dcrEndpoints{
-		authorizationEndpoint:             metadata.AuthorizationEndpoint,
-		tokenEndpoint:                     metadata.TokenEndpoint,
-		registrationEndpoint:              registrationEndpoint,
-		tokenEndpointAuthMethodsSupported: metadata.TokenEndpointAuthMethodsSupported,
-		scopesSupported:                   metadata.ScopesSupported,
-		codeChallengeMethodsSupported:     metadata.CodeChallengeMethodsSupported,
-		// The document is upstream-controlled, so a registration_endpoint on any
-		// authority the operator did not name is server-supplied input.
-		// upstreamIssuer is derived from the operator's DiscoveryURL (not from the
-		// document), so an upstream naming its own authority — or the synthesised
-		// {issuer}/register above — stays within the operator's decision to
-		// configure it, while an endpoint pointing anywhere else does not.
-		registrationEndpointServerSupplied: !networking.AuthorityMatchesAny(registrationEndpoint, upstreamIssuer),
-	}, nil
+	endpoints.registrationEndpoint = registrationEndpoint
+	// The document is upstream-controlled, so a registration_endpoint on any
+	// authority the operator did not name is server-supplied input.
+	// upstreamIssuer is derived from the operator's DiscoveryURL (not from the
+	// document), so an upstream naming its own authority — or the synthesised
+	// {issuer}/register above — stays within the operator's decision to
+	// configure it, while an endpoint pointing anywhere else does not.
+	endpoints.registrationEndpointServerSupplied = !networking.AuthorityMatchesAny(registrationEndpoint, upstreamIssuer)
+	return &endpoints, nil
 }
 
 // synthesiseRegistrationEndpoint builds {upstreamIssuer}/register, used when
@@ -1499,7 +1626,14 @@ func validateUpstreamEndpointURL(rawURL, label string) error {
 // only if S256 PKCE is advertised. Any other outcome is an error — the
 // caller has declared intent and the resolver must not silently switch to
 // a confidential-client method.
-func selectTokenEndpointAuthMethod(serverSupported, codeChallengeMethodsSupported []string, publicClient bool) (string, error) {
+//
+// configured: when non-empty (Request.TokenEndpointAuthMethod), it replaces
+// the preference order. It is returned when the upstream advertises it or
+// advertises no methods at all, with the same S256 gate on "none"; any other
+// outcome is an error for the same reason as publicClient.
+func selectTokenEndpointAuthMethod(
+	serverSupported, codeChallengeMethodsSupported []string, publicClient bool, configured string,
+) (string, error) {
 	pkceS256Advertised := slices.Contains(codeChallengeMethodsSupported, oauthproto.PKCEMethodS256)
 
 	if publicClient {
@@ -1522,6 +1656,10 @@ func selectTokenEndpointAuthMethod(serverSupported, codeChallengeMethodsSupporte
 			}
 		}
 		return "none", nil
+	}
+
+	if configured != "" {
+		return configuredTokenEndpointAuthMethod(configured, serverSupported, pkceS256Advertised)
 	}
 
 	if len(serverSupported) == 0 {
@@ -1688,4 +1826,41 @@ func hostFromURL(rawURL string) (string, error) {
 		return "", fmt.Errorf("dcr: url missing host: %q", rawURL)
 	}
 	return u.Host, nil
+}
+
+// configuredTokenEndpointAuthMethod checks the caller's configured method
+// against the upstream's advertised set. An upstream that advertises no
+// methods leaves the choice to the caller; "none" still needs S256 PKCE
+// (RFC 7636 / OAuth 2.1), as in the preference path.
+func configuredTokenEndpointAuthMethod(configured string, serverSupported []string, pkceS256Advertised bool) (string, error) {
+	if len(serverSupported) > 0 && !slices.Contains(serverSupported, configured) {
+		return "", fmt.Errorf(
+			"configured token_endpoint_auth_method %q is not among the upstream's "+
+				"token_endpoint_auth_methods_supported %v", configured, serverSupported)
+	}
+	if configured == oauthproto.TokenEndpointAuthMethodNone && !pkceS256Advertised {
+		return "", fmt.Errorf(
+			"configured token_endpoint_auth_method none requires the upstream to advertise S256 in " +
+				"code_challenge_methods_supported per RFC 7636 / OAuth 2.1")
+	}
+	return configured, nil
+}
+
+// validateConfiguredAuthMethod checks Request.TokenEndpointAuthMethod: empty,
+// or one of the methods the OAuth2 runtime can present. A public client
+// registers with none, so it cannot configure a confidential method.
+func validateConfiguredAuthMethod(method string, publicClient bool) error {
+	switch method {
+	case "":
+		return nil
+	case oauthproto.TokenEndpointAuthMethodNone,
+		oauthproto.TokenEndpointAuthMethodClientSecretBasic,
+		oauthproto.TokenEndpointAuthMethodClientSecretPost:
+	default:
+		return fmt.Errorf("dcr: unsupported token_endpoint_auth_method %q", method)
+	}
+	if publicClient && method != oauthproto.TokenEndpointAuthMethodNone {
+		return fmt.Errorf("dcr: a public client registers with token_endpoint_auth_method none, not %q", method)
+	}
+	return nil
 }

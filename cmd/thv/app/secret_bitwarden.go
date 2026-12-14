@@ -15,7 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/stacklok/toolhive/pkg/secrets"
-	"github.com/stacklok/toolhive/pkg/secrets/clients"
+	"github.com/stacklok/toolhive/pkg/secrets/clients/bitwarden"
 )
 
 func newSecretBitwardenCommand() *cobra.Command {
@@ -80,14 +80,14 @@ func loginBitwarden(cmd *cobra.Command, tokenStdin bool) error {
 func readBitwardenToken(cmd *cobra.Command, tokenStdin bool) ([]byte, error) {
 	if tokenStdin {
 		// Allow one CRLF terminator in addition to the bounded token itself.
-		value, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), clients.BitwardenAccessTokenLimit+3))
+		value, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), bitwarden.AccessTokenLimit+3))
 		if err != nil {
 			clear(value)
 			return nil, errors.New("cannot read Bitwarden access token from stdin")
 		}
 		token := strings.TrimSuffix(strings.TrimSuffix(string(value), "\n"), "\r")
 		clear(value)
-		if len(token) > clients.BitwardenAccessTokenLimit {
+		if len(token) > bitwarden.AccessTokenLimit {
 			return nil, errors.New("the Bitwarden access token exceeds the size limit")
 		}
 		return []byte(token), nil

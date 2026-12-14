@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/stacklok/toolhive/pkg/secrets/clients"
+	"github.com/stacklok/toolhive/pkg/secrets/clients/bitwarden"
 	"github.com/stacklok/toolhive/pkg/secrets/keyring"
 )
 
@@ -48,9 +48,9 @@ func NewBitwardenCredentials() *BitwardenCredentials {
 // Client resolves an explicit BWS_ACCESS_TOKEN override before reading the
 // dedicated native credential. An invalid override never falls back. The token
 // stays in memory and is passed only through the bws child's environment.
-func (b *BitwardenCredentials) Client(binaryPath string) (*clients.BitwardenClient, error) {
+func (b *BitwardenCredentials) Client(binaryPath string) (*bitwarden.Client, error) {
 	if token, present := os.LookupEnv("BWS_ACCESS_TOKEN"); present {
-		return clients.NewBitwardenClient(binaryPath, token)
+		return bitwarden.NewClient(binaryPath, token)
 	}
 	token, err := b.store.Get(bitwardenCredentialService, bitwardenCredentialAccount)
 	if errors.Is(err, keyring.ErrNotFound) {
@@ -60,7 +60,7 @@ func (b *BitwardenCredentials) Client(binaryPath string) (*clients.BitwardenClie
 		// Native command errors can contain credentials; do not wrap them.
 		return nil, errors.New("cannot read Bitwarden access token from the OS credential store; unlock it or set BWS_ACCESS_TOKEN")
 	}
-	client, err := clients.NewBitwardenClient(binaryPath, token)
+	client, err := bitwarden.NewClient(binaryPath, token)
 	if err != nil {
 		return nil, fmt.Errorf("initialize Bitwarden with saved credential (run 'thv secret bitwarden login' to replace it): %w", err)
 	}
@@ -71,7 +71,7 @@ func (b *BitwardenCredentials) Client(binaryPath string) (*clients.BitwardenClie
 // credential. It deliberately ignores BWS_ACCESS_TOKEN for this validation;
 // an existing environment override continues to take precedence at runtime.
 func (b *BitwardenCredentials) Save(ctx context.Context, binaryPath, token string) error {
-	client, err := clients.NewBitwardenClient(binaryPath, token)
+	client, err := bitwarden.NewClient(binaryPath, token)
 	if err != nil {
 		return err
 	}

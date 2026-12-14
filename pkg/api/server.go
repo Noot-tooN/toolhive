@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +48,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/fileutils"
 	"github.com/stacklok/toolhive/pkg/groups"
@@ -63,6 +65,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/storage/sqlite"
 	"github.com/stacklok/toolhive/pkg/transport/middleware/origin"
 	"github.com/stacklok/toolhive/pkg/updates"
+	"github.com/stacklok/toolhive/pkg/usagemetrics"
 	"github.com/stacklok/toolhive/pkg/workloads"
 )
 
@@ -91,7 +94,9 @@ type ServerBuilder struct {
 	nonce                string
 	keySigningCapability string
 	oidcConfig           *auth.TokenValidatorConfig
+	allowedOrigins       []string
 	otelEnabled          bool
+	usageInventory       bool
 	middlewares          []func(http.Handler) http.Handler
 	customRoutes         map[string]http.Handler
 	containerRuntime     runtime.Runtime
@@ -157,12 +162,34 @@ func (b *ServerBuilder) WithOIDCConfig(oidcConfig *auth.TokenValidatorConfig) *S
 	return b
 }
 
+// WithAllowedOrigins sets the browser Origins admitted on a TCP listener. A
+// non-empty list replaces the loopback defaults a loopback bind derives (see
+// origin.ResolveAllowedOrigins). The host of each entry is also accepted in
+// the Host header (see hostGuard). Build rejects an entry that is not a
+// scheme://host[:port] origin (see origin.ValidateOrigin).
+func (b *ServerBuilder) WithAllowedOrigins(origins []string) *ServerBuilder {
+	b.allowedOrigins = slices.Clone(origins)
+	return b
+}
+
 // WithOtelEnabled enables OTEL HTTP middleware for distributed tracing.
 // When enabled, the server extracts W3C traceparent headers from incoming requests
 // and creates child OTEL spans for each request. Requires OTEL to be initialized
 // (via telemetry.NewProvider) before the server starts.
 func (b *ServerBuilder) WithOtelEnabled(enabled bool) *ServerBuilder {
 	b.otelEnabled = enabled
+	return b
+}
+
+// WithUsageInventory enables the anonymous skill and plugin usage report. When
+// enabled, the server periodically sends how many skills and plugins are
+// installed, in total and per AI client, to the Stacklok usage metrics
+// endpoint. Names, references and paths are never sent. The report honours the
+// same opt-outs as other usage metrics (CI detection, TOOLHIVE_USAGE_METRICS_ENABLED
+// and `thv config usage-metrics disable`). Disabled by default so embedders
+// opt in explicitly; `thv serve` enables it.
+func (b *ServerBuilder) WithUsageInventory(enabled bool) *ServerBuilder {
+	b.usageInventory = enabled
 	return b
 }
 
@@ -198,6 +225,14 @@ func (b *ServerBuilder) WithRoute(prefix string, handler http.Handler) *ServerBu
 
 // Build creates and configures the HTTP router
 func (b *ServerBuilder) Build(ctx context.Context) (*chi.Mux, error) {
+	// Fail at startup on an entry that would never match, rather than dropping
+	// it silently: a bare host name or a path is an easy typo to make.
+	for _, o := range b.allowedOrigins {
+		if err := origin.ValidateOrigin(o); err != nil {
+			return nil, fmt.Errorf("invalid --allowed-origins entry %q: %w", o, err)
+		}
+	}
+
 	r := chi.NewRouter()
 
 	// OTEL middleware must be outermost so its span is still active when recovery
@@ -239,29 +274,33 @@ func (b *ServerBuilder) Build(ctx context.Context) (*chi.Mux, error) {
 	// Add update check middleware
 	r.Use(updateCheckMiddleware())
 
-	// Reject cross-origin browser requests before they reach auth or handlers.
-	// The management API creates workloads with caller-named host bind mounts,
-	// so a cross-origin page must not be able to drive it (GHSA-xv9h-79wp-q9w6).
-	// Skipped for UNIX-socket mode, which no web page can reach.
+	// Reject cross-origin and DNS-rebinding browser requests before they reach
+	// auth or handlers. The management API creates workloads with caller-named
+	// host bind mounts and returns workload configuration, so a web page must
+	// not be able to drive or read it (GHSA-xv9h-79wp-q9w6,
+	// GHSA-5rmv-vp45-994h). Skipped for UNIX-socket mode, which no web page can
+	// reach.
 	if !b.isUnixSocket {
-		// A loopback bind yields a loopback-only allowlist; a non-loopback bind
-		// (or --port 0, whose real port is unknown until the listener binds)
-		// yields none, which makes origin.NewHandler a pass-through — matching
-		// the `thv proxy` behaviour, where operators exposing a public listener
-		// must front it with a reverse proxy that enforces Origin. We WARN in
-		// that case so the disabled protection is visible. A parse error needs
-		// no handling here: the same address fails net.Listen in NewServer, so
-		// there is no running-but-unprotected window.
+		// A parse error needs no handling here: the same address fails
+		// net.Listen in NewServer, so there is no running-but-unprotected
+		// window.
 		if host, portStr, err := net.SplitHostPort(b.address); err == nil {
 			port, _ := strconv.Atoi(portStr) // non-numeric → 0 → empty allowlist below
-			allowed := origin.ResolveAllowedOrigins(host, port, nil)
+			// A loopback bind derives a loopback-only allowlist. A non-loopback
+			// bind (or --port 0, whose real port is unknown until the listener
+			// binds) derives none, and NewBrowserGuard then rejects every
+			// request carrying an Origin (GHSA-9x86-xxq3-6xmj). This is
+			// stricter than `thv run` / `thv proxy`, which pass through: the
+			// management API is more privileged than an MCP proxy.
+			allowed := origin.ResolveAllowedOrigins(host, port, b.allowedOrigins)
 			if len(allowed) == 0 {
-				slog.Warn("API server Origin validation is disabled for this bind address; "+
-					"cross-origin browser requests are not rejected at this layer. "+
-					"Front a non-loopback listener with a reverse proxy that enforces Origin.",
+				slog.Warn("API server rejects every browser request that carries an Origin header "+
+					"for this bind address; pass --allowed-origins to admit a browser client",
 					"address", b.address)
 			}
-			r.Use(origin.NewHandler(allowed))
+			// The Host check runs first: it is the only check a rebinding page
+			// fails, because its same-origin GETs carry no Origin.
+			r.Use(hostGuard(host, b.allowedOrigins), origin.NewBrowserGuard(allowed))
 		}
 		// Defence in depth: require application/json on state-changing requests
 		// that carry a body. text/plain, form encodings, and an absent
@@ -424,8 +463,9 @@ func (b *ServerBuilder) createDefaultPluginManager() error {
 	packager := ociplugins.NewPackager(ociStore)
 
 	materializers := map[string]plugins.MaterializationAdapter{
-		string(client.ClaudeCode): adapters.NewClaudeCodeAdapter(cm),
-		string(client.Codex):      adapters.NewCodexAdapter(cm),
+		string(client.ClaudeCode):  adapters.NewClaudeCodeAdapter(cm),
+		string(client.Codex):       adapters.NewCodexAdapter(cm),
+		string(client.Antigravity): adapters.NewAntigravityAdapter(cm),
 	}
 
 	pluginOpts := []pluginsvc.Option{
@@ -604,6 +644,8 @@ type Server struct {
 	keySigningCapability string
 	skillStoreCloser     io.Closer
 	pluginStoreCloser    io.Closer
+	// inventoryReporter is nil unless the builder enabled WithUsageInventory.
+	inventoryReporter *usagemetrics.InventoryReporter
 }
 
 // NewServer creates a new Server instance from a pre-configured builder
@@ -611,6 +653,17 @@ func NewServer(ctx context.Context, builder *ServerBuilder) (*Server, error) {
 	handler, err := builder.Build(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build server handler: %w", err)
+	}
+
+	var inventoryReporter *usagemetrics.InventoryReporter
+	if builder.usageInventory {
+		inventoryReporter, err = usagemetrics.NewInventoryReporter(
+			inventorySnapshot(builder.skillManager, builder.pluginManager),
+			usageMetricsEnabled,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create usage inventory reporter: %w", err)
+		}
 	}
 
 	listener, addrType, err := createListener(builder.address, builder.isUnixSocket)
@@ -644,6 +697,7 @@ func NewServer(ctx context.Context, builder *ServerBuilder) (*Server, error) {
 		keySigningCapability: builder.keySigningCapability,
 		skillStoreCloser:     builder.skillStoreCloser,
 		pluginStoreCloser:    builder.pluginStoreCloser,
+		inventoryReporter:    inventoryReporter,
 	}, nil
 }
 
@@ -665,6 +719,11 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 
+	// The reporter stops, and Start waits for it, before the stores it reads
+	// are closed, whichever way Start returns.
+	stopReporter := s.startInventoryReporter(ctx)
+	defer stopReporter()
+
 	// Start server in a goroutine
 	serverErr := make(chan error, 1)
 	go func() {
@@ -677,13 +736,35 @@ func (s *Server) Start(ctx context.Context) error {
 	// Wait for context cancellation or server error
 	select {
 	case <-ctx.Done():
+		stopReporter()
 		return s.shutdown()
 	case err := <-serverErr:
 		if err != nil {
+			stopReporter()
 			s.cleanup()
 			return err
 		}
 		return nil
+	}
+}
+
+// startInventoryReporter runs the usage inventory reporter, if one is
+// configured, until ctx is cancelled or the returned function is called. The
+// returned function cancels the reporter and blocks until Run has returned, so
+// no snapshot is in flight afterwards. It is safe to call more than once.
+func (s *Server) startInventoryReporter(ctx context.Context) func() {
+	if s.inventoryReporter == nil {
+		return func() {}
+	}
+	reportCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.inventoryReporter.Run(reportCtx)
+	}()
+	return func() {
+		cancel()
+		<-done
 	}
 }
 

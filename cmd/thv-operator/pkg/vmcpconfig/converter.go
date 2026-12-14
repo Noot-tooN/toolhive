@@ -5,6 +5,7 @@
 package vmcpconfig
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/spectoconfig"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
+	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/converters"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
@@ -46,6 +48,19 @@ const (
 type Converter struct {
 	oidcResolver oidc.Resolver
 	k8sClient    client.Client
+	defaultRedis *controllerutil.DefaultRedisConfig
+}
+
+// ConverterOption configures a Converter's injected dependencies.
+type ConverterOption func(*Converter)
+
+// WithDefaultRedisConfig supplies the read-only global Redis snapshot loaded at
+// operator startup. Nil disables the global fallback. It does not read Secrets or
+// connect to Redis; the controller projects referenced Secrets into workloads.
+func WithDefaultRedisConfig(defaults *controllerutil.DefaultRedisConfig) ConverterOption {
+	return func(c *Converter) {
+		c.defaultRedis = defaults
+	}
 }
 
 // DelegateClientConfigValidationError marks an invalid delegate-client
@@ -68,18 +83,24 @@ func (e *DelegateClientConfigValidationError) Unwrap() error {
 // (kubernetes, configMap, inline). Use a mock resolver in tests.
 // k8sClient is required for resolving MCPToolConfig references and fetching referenced
 // VirtualMCPCompositeToolDefinition resources.
+// Without WithDefaultRedisConfig, only explicit session storage is configured;
+// conversion does not read the operator's environment.
 // Returns an error if oidcResolver or k8sClient is nil.
-func NewConverter(oidcResolver oidc.Resolver, k8sClient client.Client) (*Converter, error) {
+func NewConverter(oidcResolver oidc.Resolver, k8sClient client.Client, options ...ConverterOption) (*Converter, error) {
 	if oidcResolver == nil {
 		return nil, fmt.Errorf("oidcResolver is required")
 	}
 	if k8sClient == nil {
 		return nil, fmt.Errorf("k8sClient is required")
 	}
-	return &Converter{
+	c := &Converter{
 		oidcResolver: oidcResolver,
 		k8sClient:    k8sClient,
-	}, nil
+	}
+	for _, option := range options {
+		option(c)
+	}
+	return c, nil
 }
 
 // Convert converts VirtualMCPServer CRD spec to a vmcp Config and an optional
@@ -110,6 +131,10 @@ func (c *Converter) Convert(
 	if len(vmcp.Spec.PassthroughHeaders) > 0 {
 		config.PassthroughHeaders = vmcp.Spec.PassthroughHeaders
 	}
+
+	// Promoted top-level field. Admission rejects setting it together with
+	// spec.config.instructions, which otherwise passes through as is.
+	config.Instructions = cmp.Or(vmcp.Spec.Instructions.DeepCopy(), config.Instructions)
 
 	// Override name with the CR name (authoritative source)
 	config.Name = vmcp.Name
@@ -157,15 +182,12 @@ func (c *Converter) Convert(
 	normalizedTelemetry := c.normalizeTelemetry(ctx, vmcp, telemetryCfg)
 	config.Telemetry = normalizedTelemetry
 
-	if vmcp.Spec.Config.Audit != nil && vmcp.Spec.Config.Audit.Enabled {
-		config.Audit = vmcp.Spec.Config.Audit
-	}
+	applyAudit(config, vmcp)
 
-	if config.Audit != nil && config.Audit.Component == "" {
-		config.Audit.Component = vmcp.Name
+	config.SessionStorage, err = convertSessionStorage(vmcp, c.defaultRedis)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to convert session storage: %w", err)
 	}
-
-	config.SessionStorage = convertSessionStorage(vmcp)
 
 	// Apply operational defaults (fills missing values)
 	config.EnsureOperationalDefaults()
@@ -270,12 +292,13 @@ func (c *Converter) resolveAuthzConfigRef(
 	}
 
 	authz := &vmcpconfig.AuthzConfig{
-		Type:            "cedar",
-		Policies:        opts.Policies,
-		EntitiesJSON:    opts.EntitiesJSON,
-		GroupClaimName:  opts.GroupClaimName,
-		RoleClaimName:   opts.RoleClaimName,
-		GroupEntityType: opts.GroupEntityType,
+		Type:              "cedar",
+		Policies:          opts.Policies,
+		EntitiesJSON:      opts.EntitiesJSON,
+		GroupClaimName:    opts.GroupClaimName,
+		RoleClaimName:     opts.RoleClaimName,
+		GroupEntityType:   opts.GroupEntityType,
+		MultiValuedClaims: opts.MultiValuedClaims,
 	}
 
 	// PrimaryUpstreamProvider is an auth-server (control-plane) property resolved
@@ -293,11 +316,13 @@ func (c *Converter) resolveAuthzConfigRef(
 // convertAuthzConfig resolves the AuthzConfig from either the inline spec or a
 // referenced ConfigMap and applies spec-level overrides for the source-agnostic
 // Cedar JWT-claim mapping fields (GroupClaimName, RoleClaimName,
-// GroupEntityType). PrimaryUpstreamProvider lives on
-// spec.authServerConfig.primaryUpstreamProvider and is resolved separately by
-// resolvePrimaryUpstreamProvider. The ConfigMap path uses the shared loader so
-// the same fetch/parse/validate path is exercised here as in the
-// MCPServer/MCPRemoteProxy runner flow.
+// GroupEntityType, MultiValuedClaims) through
+// controllerutil.ApplyClaimMappingOverridesToOptions, the same precedence
+// helper the MCPServer/MCPRemoteProxy runner path uses. PrimaryUpstreamProvider
+// lives on spec.authServerConfig.primaryUpstreamProvider and is resolved
+// separately by resolvePrimaryUpstreamProvider. The ConfigMap path uses the
+// shared loader so the same fetch/parse/validate path is exercised here as in
+// the runner flow.
 func (c *Converter) convertAuthzConfig(
 	ctx context.Context,
 	vmcp *mcpv1beta1.VirtualMCPServer,
@@ -308,6 +333,11 @@ func (c *Converter) convertAuthzConfig(
 	// source the policies are loaded from. Unknown values are rejected by the
 	// default arm of the switch below.
 	authz := &vmcpconfig.AuthzConfig{Type: "cedar"}
+
+	// Inline sources carry no claim-mapping baseline, so only the spec-level
+	// fields apply. The ConfigMap arm replaces this with the ConfigMap values
+	// overlaid by the spec.
+	claimMapping := controllerutil.ApplyClaimMappingOverridesToOptions(nil, authzRef)
 
 	// Pull policy content from the chosen source.
 	switch authzRef.Type {
@@ -329,13 +359,13 @@ func (c *Converter) convertAuthzConfig(
 		}
 		authz.Policies = opts.Policies
 		authz.EntitiesJSON = opts.EntitiesJSON
-		// ConfigMap-supplied JWT-claim mapping values are the default; spec-level
-		// overrides apply below. PrimaryUpstreamProvider is an auth-server property
-		// (spec.authServerConfig.primaryUpstreamProvider) so it is not read from
-		// the ConfigMap payload here.
-		authz.GroupClaimName = opts.GroupClaimName
-		authz.RoleClaimName = opts.RoleClaimName
-		authz.GroupEntityType = opts.GroupEntityType
+		// ConfigMap-supplied JWT-claim mapping values are the baseline and the
+		// spec wins when both are set: the spec is the control-plane source of
+		// truth and the ConfigMap is data-plane content that may be written by
+		// an external controller. PrimaryUpstreamProvider is an auth-server
+		// property (spec.authServerConfig.primaryUpstreamProvider) so it is not
+		// read from the ConfigMap payload here.
+		claimMapping = controllerutil.ApplyClaimMappingOverridesToOptions(opts, authzRef)
 
 	default:
 		// Defense in depth. The CRD enum (configMap;inline) blocks unknown
@@ -347,19 +377,10 @@ func (c *Converter) convertAuthzConfig(
 		return nil, fmt.Errorf("unsupported authz config type %q", authzRef.Type)
 	}
 
-	// Spec-level overrides for source-agnostic fields. Spec wins over ConfigMap
-	// when both are set — the spec is the control-plane source of truth and the
-	// ConfigMap is data-plane content that may be written by an external
-	// controller.
-	if authzRef.GroupClaimName != "" {
-		authz.GroupClaimName = authzRef.GroupClaimName
-	}
-	if authzRef.RoleClaimName != "" {
-		authz.RoleClaimName = authzRef.RoleClaimName
-	}
-	if authzRef.GroupEntityType != "" {
-		authz.GroupEntityType = authzRef.GroupEntityType
-	}
+	authz.GroupClaimName = claimMapping.GroupClaimName
+	authz.RoleClaimName = claimMapping.RoleClaimName
+	authz.GroupEntityType = claimMapping.GroupEntityType
+	authz.MultiValuedClaims = claimMapping.MultiValuedClaims
 
 	if err := c.resolvePrimaryUpstreamProvider(vmcp, authz); err != nil {
 		return nil, err
@@ -480,6 +501,8 @@ func mapResolvedOIDCToVmcpConfigFromRef(
 		Issuer:                          resolved.Issuer,
 		ClientID:                        resolved.ClientID,
 		Audience:                        resolved.Audience,
+		RequiredSubject:                 resolved.RequiredSubject,
+		RequiredSubjectPrefix:           resolved.RequiredSubjectPrefix,
 		Resource:                        resolved.ResourceURL,
 		JWKSURL:                         resolved.JWKSURL,
 		IntrospectionURL:                resolved.IntrospectionURL,
@@ -488,6 +511,8 @@ func mapResolvedOIDCToVmcpConfigFromRef(
 		InsecureAllowHTTP:               resolved.InsecureAllowHTTP,
 		Scopes:                          resolved.Scopes,
 		CABundlePath:                    resolved.ThvCABundlePath,
+		JWKSAuthTokenPath:               resolved.JWKSAuthTokenPath,
+		TokenHeader:                     resolved.TokenHeader,
 	}
 
 	// MCPOIDCConfig inline type may have a client secret
@@ -517,32 +542,63 @@ func (*Converter) normalizeTelemetry(
 	return nil
 }
 
+// applyAudit takes the audit config from spec.config when it is enabled and
+// defaults its component to the VirtualMCPServer name.
+func applyAudit(config *vmcpconfig.Config, vmcp *mcpv1beta1.VirtualMCPServer) {
+	if vmcp.Spec.Config.Audit != nil && vmcp.Spec.Config.Audit.Enabled {
+		config.Audit = vmcp.Spec.Config.Audit
+	}
+
+	if config.Audit != nil && config.Audit.Component == "" {
+		config.Audit.Component = vmcp.Name
+	}
+}
+
 // convertSessionStorage populates SessionStorage from the VirtualMCPServer spec.
-// Falls back to TOOLHIVE_DEFAULT_REDIS_ADDR when spec.sessionStorage is nil.
+// Uses the injected global Redis default for absent or non-Redis storage,
+// preserving the existing VirtualMCPServer fallback policy.
+// The key prefix is always scoped to this VirtualMCPServer, so vMCPs that share
+// a Redis never resume, rewrite or delete each other's session records.
 // PasswordRef is K8s-specific and is resolved separately; the password is injected
 // as the THV_SESSION_REDIS_PASSWORD environment variable by the deployment builder.
-func convertSessionStorage(vmcp *mcpv1beta1.VirtualMCPServer) *vmcpconfig.SessionStorageConfig {
+func convertSessionStorage(
+	vmcp *mcpv1beta1.VirtualMCPServer, defaults *controllerutil.DefaultRedisConfig,
+) (*vmcpconfig.SessionStorageConfig, error) {
+	keyPrefix := func(base string) (string, error) {
+		return runner.ScopedSessionKeyPrefix(cmp.Or(base, vmcpconfig.DefaultSessionKeyPrefix),
+			runner.SessionKeyKindVirtualMCPServer, vmcp.Namespace, vmcp.Name)
+	}
 	if vmcp.Spec.SessionStorage != nil &&
 		vmcp.Spec.SessionStorage.Provider == mcpv1beta1.SessionStorageProviderRedis {
+		prefix, err := keyPrefix(vmcp.Spec.SessionStorage.KeyPrefix)
+		if err != nil {
+			return nil, err
+		}
 		return &vmcpconfig.SessionStorageConfig{
 			Provider:  vmcp.Spec.SessionStorage.Provider,
 			Address:   vmcp.Spec.SessionStorage.Address,
 			DB:        vmcp.Spec.SessionStorage.DB,
-			KeyPrefix: vmcp.Spec.SessionStorage.KeyPrefix,
-			// spec.sessionStorage.tls is the only TLS source (CEL rejects
+			KeyPrefix: prefix,
+			// Explicit spec.sessionStorage.tls overrides global defaults (CEL rejects
 			// spec.config.sessionStorage.tls); CACertFile points at the CA bundle
 			// the deployment builder mounts from caCertSecretRef.
 			TLS: controllerutil.SessionRedisTLSConfig(vmcp.Spec.SessionStorage),
-		}
+		}, nil
 	}
 
-	if def := controllerutil.ReadDefaultRedisConfig(); def != nil {
-		return &vmcpconfig.SessionStorageConfig{
-			Provider: mcpv1beta1.SessionStorageProviderRedis,
-			Address:  def.Addr,
+	if def := defaults; def != nil {
+		prefix, err := keyPrefix("")
+		if err != nil {
+			return nil, err
 		}
+		return &vmcpconfig.SessionStorageConfig{
+			Provider:  mcpv1beta1.SessionStorageProviderRedis,
+			Address:   def.Addr,
+			KeyPrefix: prefix,
+			TLS:       controllerutil.SessionRedisTLSConfig(def.SessionStorage()),
+		}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // convertAuthServerConfig converts the inline EmbeddedAuthServerConfig from the
@@ -696,8 +752,21 @@ func (c *Converter) convertOutgoingAuth(
 		outgoing.Default = defaultStrategy
 	}
 
-	// Convert per-backend overrides
+	// Convert per-backend overrides. An explicit entry wins over the auth the
+	// backend's workload references (see vmcpconfig.OutgoingAuthConfig.ApplyToBackend).
 	for backendName, backendAuth := range vmcp.Spec.OutgoingAuth.Backends {
+		if backendAuth.Type == mcpv1beta1.BackendAuthTypeDiscovered {
+			// A "discovered" entry asks for the workload's own auth, so it must not
+			// become an override. In discovered mode it travels as a marker the vMCP
+			// resolves against the auth it discovers; in inline mode the reconciler
+			// embeds the workload's strategy itself, so the entry is dropped here.
+			if outgoing.Source == "discovered" {
+				outgoing.Backends[backendName] = &authtypes.BackendAuthStrategy{
+					Type: authtypes.StrategyTypeDiscovered,
+				}
+			}
+			continue
+		}
 		strategy, err := c.convertBackendAuthConfig(ctx, vmcp, backendName, &backendAuth)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert backend auth for %s: %w", backendName, err)
@@ -715,7 +784,9 @@ func (c *Converter) convertBackendAuthConfig(
 	backendName string,
 	crdConfig *mcpv1beta1.BackendAuthConfig,
 ) (*authtypes.BackendAuthStrategy, error) {
-	// If type is "discovered", return unauthenticated strategy
+	// If type is "discovered", return unauthenticated strategy. Only the default
+	// reaches this: per-backend "discovered" entries are handled in
+	// convertOutgoingAuth so they defer to the workload's auth.
 	if crdConfig.Type == mcpv1beta1.BackendAuthTypeDiscovered {
 		return &authtypes.BackendAuthStrategy{
 			Type: authtypes.StrategyTypeUnauthenticated,
@@ -767,18 +838,10 @@ func (*Converter) convertExternalAuthConfigToStrategy(
 		return nil, fmt.Errorf("failed to convert external auth config to strategy: %w", err)
 	}
 
-	// Enrich with unique env var names per ExternalAuthConfig to avoid conflicts
-	// when multiple configs of the same type reference different secrets
-	if strategy.TokenExchange != nil &&
-		externalAuthConfig.Spec.TokenExchange != nil &&
-		externalAuthConfig.Spec.TokenExchange.ClientSecretRef != nil {
-		strategy.TokenExchange.ClientSecretEnv = controllerutil.GenerateUniqueTokenExchangeEnvVarName(externalAuthConfig.Name)
-	}
-	if strategy.HeaderInjection != nil &&
-		externalAuthConfig.Spec.HeaderInjection != nil &&
-		externalAuthConfig.Spec.HeaderInjection.ValueSecretRef != nil {
-		strategy.HeaderInjection.HeaderValueEnv = controllerutil.GenerateUniqueHeaderInjectionEnvVarName(externalAuthConfig.Name)
-	}
+	// Point secret-bearing fields at the env vars the Deployment mounts, using
+	// the same helper as the reconciler so every strategy type (including xaa)
+	// names a secret that is actually mounted.
+	controllerutil.SetUniqueSecretEnvNames(strategy, externalAuthConfig)
 
 	return strategy, nil
 }

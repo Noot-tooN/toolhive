@@ -38,6 +38,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/oauthproto/oautherr"
 )
 
 // testTokenResponse is a test helper to produce token responses.
@@ -369,7 +370,7 @@ func TestNewOAuth2Provider_TokenEndpointAuthMethod(t *testing.T) {
 
 			provider, err := NewOAuth2Provider(config)
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantAuthStyle, provider.oauth2Config.Endpoint.AuthStyle,
+			assert.Equal(t, tt.wantAuthStyle, provider.client.Load().oauth2.Endpoint.AuthStyle,
 				"oauth2 endpoint auth style must reflect the negotiated method")
 
 			_, err = provider.exchangeCodeForTokens(context.Background(), "auth-code", "")
@@ -449,6 +450,86 @@ func TestBaseOAuth2Provider_RefreshTokens_TokenEndpointAuthMethod(t *testing.T) 
 	assert.Equal(t, clientID, gotUser)
 	assert.Equal(t, clientSecret, gotPass)
 	assert.Empty(t, gotBodySecret, "client_secret must not also appear in the refresh POST body")
+}
+
+// TestBaseOAuth2Provider_AuthorizationResponseIssuer pins that an OAuth2
+// upstream reports a configured issuer, and requires iss whenever it has one.
+func TestBaseOAuth2Provider_AuthorizationResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	mock := newMockOAuth2Server()
+	t.Cleanup(mock.Close)
+	newProvider := func(issuer string) (*BaseOAuth2Provider, error) {
+		return NewOAuth2Provider(&OAuth2Config{
+			CommonOAuthConfig: CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/callback",
+			},
+			AuthorizationEndpoint: mock.URL + "/authorize",
+			TokenEndpoint:         mock.URL + "/token",
+			Issuer:                issuer,
+		})
+	}
+
+	provider, err := newProvider("")
+	require.NoError(t, err)
+	issuer, required := provider.AuthorizationResponseIssuer()
+	assert.Empty(t, issuer)
+	assert.False(t, required)
+
+	provider, err = newProvider("https://accounts.google.com")
+	require.NoError(t, err)
+	issuer, required = provider.AuthorizationResponseIssuer()
+	assert.Equal(t, "https://accounts.google.com", issuer)
+	assert.True(t, required)
+
+	_, err = newProvider("ftp://accounts.google.com")
+	require.ErrorContains(t, err, "invalid issuer")
+}
+
+// TestOAuth2Config_ValidateIssuer pins the issuer check embedders reach
+// through OAuth2Config.ValidateWithInsecure: the issuer must be an https URL
+// (http with insecureAllowHTTP) without a query or fragment.
+func TestOAuth2Config_ValidateIssuer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		issuer   string
+		insecure bool
+		wantErr  string
+	}{
+		{name: "https issuer passes", issuer: "https://idp.example.com"},
+		{name: "not a URL is rejected", issuer: "not a url", wantErr: "invalid issuer"},
+		{name: "http issuer is rejected", issuer: "http://idp.example.com", wantErr: "invalid issuer"},
+		{name: "http issuer passes with insecureAllowHTTP", issuer: "http://idp.example.com", insecure: true},
+		{name: "query is rejected", issuer: "https://idp.example.com?tenant=a", wantErr: "must not have a query or fragment"},
+		{name: "fragment is rejected", issuer: "https://idp.example.com#a", wantErr: "must not have a query or fragment"},
+		{
+			name: "query is rejected with insecureAllowHTTP", issuer: "http://idp.example.com?", insecure: true,
+			wantErr: "must not have a query or fragment",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &OAuth2Config{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:    "test-client",
+					RedirectURI: "http://localhost:8080/callback",
+				},
+				AuthorizationEndpoint: "https://idp.example.com/authorize",
+				TokenEndpoint:         "https://idp.example.com/token",
+				Issuer:                tt.issuer,
+			}
+			err := cfg.ValidateWithInsecure(tt.insecure)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }
 
 func TestBaseOAuth2Provider_Type(t *testing.T) {
@@ -1027,8 +1108,8 @@ func TestBaseOAuth2Provider_RefreshTokens(t *testing.T) {
 		require.NoError(t, err)
 
 		_, err = provider.RefreshTokens(ctx, "expired-refresh-token", "")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid_grant")
+		require.ErrorIs(t, err, ErrGrantRejected)
+		assert.Equal(t, "token request failed: invalid_grant - The refresh token has expired", err.Error())
 	})
 
 	t.Run("empty refresh token returns error", func(t *testing.T) {
@@ -1081,6 +1162,7 @@ func TestBaseOAuth2Provider_RefreshTokens(t *testing.T) {
 		_, err = provider.RefreshTokens(ctx, "refresh-token", "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "token request failed")
+		assert.NotErrorIs(t, err, ErrGrantRejected)
 	})
 
 	t.Run("refresh request scope parameter", func(t *testing.T) {
@@ -1245,6 +1327,15 @@ func TestBaseOAuth2Provider_WithOAuth2HTTPClient(t *testing.T) {
 	result, err := provider.exchangeCodeForTokens(ctx, "test-code", "")
 	require.NoError(t, err)
 	assert.NotEmpty(t, result.tokens.AccessToken)
+}
+
+func TestConvertOAuth2Token_OmitsUnexpectedTokenType(t *testing.T) {
+	t.Parallel()
+
+	tokens, err := convertOAuth2Token(&oauth2.Token{AccessToken: "test-token", TokenType: "provider-controlled-value"})
+
+	require.EqualError(t, err, `unexpected token_type: expected "Bearer"`)
+	assert.Nil(t, tokens)
 }
 
 func TestBaseOAuth2Provider_TokenTypeValidation(t *testing.T) {
@@ -2959,6 +3050,109 @@ func TestOAuth2Config_AllowPrivateIPs(t *testing.T) {
 	})
 }
 
+// TestOAuth2Config_TokenEndpointServerSupplied pins that a token endpoint the
+// upstream's metadata named is dialed under the server-supplied policy: its
+// loopback host does not by itself permit the loopback dial; only
+// AllowPrivateIPs does.
+func TestOAuth2Config_TokenEndpointServerSupplied(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		serverSupplied  bool
+		allowPrivateIPs bool
+		wantReached     bool
+	}{
+		"operator-configured loopback endpoint is reached": {wantReached: true},
+		"server-supplied loopback endpoint is refused":     {serverSupplied: true},
+		"server-supplied loopback endpoint with AllowPrivateIPs is reached": {
+			serverSupplied: true, allowPrivateIPs: true, wantReached: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var reached atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				reached.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"a","token_type":"Bearer"}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			provider, err := NewOAuth2Provider(&OAuth2Config{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:    "test-client",
+					RedirectURI: "http://localhost:8080/callback",
+				},
+				AuthorizationEndpoint:       srv.URL + "/authorize",
+				TokenEndpoint:               srv.URL + "/token",
+				AllowPrivateIPs:             tc.allowPrivateIPs,
+				TokenEndpointServerSupplied: tc.serverSupplied,
+			})
+			require.NoError(t, err)
+			t.Cleanup(provider.CloseIdleConnections)
+
+			_, err = provider.RefreshTokens(context.Background(), "refresh-token", "")
+			assert.Equal(t, tc.wantReached, reached.Load())
+			if !tc.wantReached {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "private IP address")
+			}
+		})
+	}
+}
+
+// TestOAuth2Config_InsecureAllowHTTPCoversUserInfo verifies that the provider's
+// InsecureAllowHTTP admits a plain-HTTP userinfo endpoint on a non-loopback
+// host, through both OAuth2Config.Validate and NewOAuth2Provider. The mock
+// server is loopback, so only the userinfo endpoint depends on the flag.
+func TestOAuth2Config_InsecureAllowHTTPCoversUserInfo(t *testing.T) {
+	t.Parallel()
+
+	mock := newMockOAuth2Server()
+	t.Cleanup(mock.Close)
+
+	newConfig := func(insecureAllowHTTP bool) *OAuth2Config {
+		return &OAuth2Config{
+			CommonOAuthConfig: CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/callback",
+			},
+			AuthorizationEndpoint: mock.URL + "/authorize",
+			TokenEndpoint:         mock.URL + "/token",
+			UserInfo:              &UserInfoConfig{EndpointURL: "http://identity-shim.default.svc.cluster.local/userinfo"},
+			InsecureAllowHTTP:     insecureAllowHTTP,
+		}
+	}
+
+	tests := []struct {
+		name              string
+		insecureAllowHTTP bool
+		wantErr           string
+	}{
+		{name: "allowed with InsecureAllowHTTP", insecureAllowHTTP: true},
+		{name: "rejected without InsecureAllowHTTP", wantErr: "invalid userinfo config: endpoint_url with http scheme requires loopback address"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			validateErr := newConfig(tt.insecureAllowHTTP).Validate()
+			provider, providerErr := NewOAuth2Provider(newConfig(tt.insecureAllowHTTP))
+			if tt.wantErr == "" {
+				require.NoError(t, validateErr)
+				require.NoError(t, providerErr)
+				t.Cleanup(provider.CloseIdleConnections)
+				return
+			}
+			require.ErrorContains(t, validateErr, tt.wantErr)
+			require.ErrorContains(t, providerErr, tt.wantErr)
+		})
+	}
+}
+
 func TestValidateAdditionalTokenParams(t *testing.T) {
 	t.Parallel()
 
@@ -3272,4 +3466,174 @@ func TestInjectedClientRejectsCABundle(t *testing.T) {
 		require.Error(t, err)
 		assert.NotErrorIs(t, err, ErrCABundleWithInjectedClient)
 	})
+}
+
+func TestFormatOAuth2Error_GrantRejected(t *testing.T) {
+	t.Parallel()
+
+	retrieveErr := func(status int, code string) error {
+		return &oauth2.RetrieveError{
+			Response:  &http.Response{StatusCode: status},
+			ErrorCode: code,
+		}
+	}
+
+	tests := []struct {
+		name             string
+		err              error
+		wantInvalidGrant bool
+	}{
+		{name: "invalid_grant with 400", err: retrieveErr(http.StatusBadRequest, "invalid_grant"), wantInvalidGrant: true},
+		{name: "invalid_grant with 401", err: retrieveErr(http.StatusUnauthorized, "invalid_grant"), wantInvalidGrant: true},
+		{name: "invalid_grant with 200", err: retrieveErr(http.StatusOK, "invalid_grant"), wantInvalidGrant: true},
+		{name: "invalid_grant without response", err: &oauth2.RetrieveError{ErrorCode: "invalid_grant"}},
+		{name: "invalid_grant with 429", err: retrieveErr(http.StatusTooManyRequests, "invalid_grant")},
+		{name: "invalid_grant with 5xx", err: retrieveErr(http.StatusBadGateway, "invalid_grant")},
+		{name: "other error code", err: retrieveErr(http.StatusBadRequest, "invalid_client")},
+		{name: "no error code", err: retrieveErr(http.StatusBadRequest, "")},
+		{name: "network error", err: errors.New("dial tcp: connection refused")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := formatOAuth2Error(tt.err)
+			require.Error(t, err)
+			assert.Equal(t, tt.wantInvalidGrant, errors.Is(err, ErrGrantRejected), "err = %v", err)
+		})
+	}
+}
+
+// TestFormatOAuth2Error_KeepsRetrieveErrorInChain verifies that a token
+// endpoint failure keeps its *oauth2.RetrieveError reachable for the oautherr
+// predicates while its message stays the sanitized text, with no response body.
+func TestFormatOAuth2Error_KeepsRetrieveErrorInChain(t *testing.T) {
+	t.Parallel()
+
+	const body = `secret-response-body`
+	retrieveErr := func(status int, code, desc string) *oauth2.RetrieveError {
+		return &oauth2.RetrieveError{
+			Response: &http.Response{
+				StatusCode: status,
+				Request:    &http.Request{Header: http.Header{"Authorization": {"Basic c2VjcmV0"}}},
+			},
+			Body:             []byte(body),
+			ErrorCode:        code,
+			ErrorDescription: desc,
+		}
+	}
+
+	tests := []struct {
+		name          string
+		err           *oauth2.RetrieveError
+		wantMsg       string
+		wantPermanent bool
+		wantRejected  bool
+	}{
+		{
+			name:          "invalid_grant",
+			err:           retrieveErr(http.StatusBadRequest, "invalid_grant", "revoked"),
+			wantMsg:       "token request failed: invalid_grant - revoked",
+			wantPermanent: true,
+			wantRejected:  true,
+		},
+		{
+			name:          "invalid_client",
+			err:           retrieveErr(http.StatusUnauthorized, "invalid_client", "unknown client"),
+			wantMsg:       "token request failed: invalid_client - unknown client",
+			wantPermanent: true,
+		},
+		{
+			name:    "503",
+			err:     retrieveErr(http.StatusServiceUnavailable, "", ""),
+			wantMsg: "token request failed with status 503",
+		},
+		{
+			name:    "429",
+			err:     retrieveErr(http.StatusTooManyRequests, "", ""),
+			wantMsg: "token request failed with status 429",
+		},
+		{
+			name:    "4xx without an error code",
+			err:     retrieveErr(http.StatusForbidden, "", ""),
+			wantMsg: "token request failed with status 403",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := formatOAuth2Error(tt.err)
+
+			assert.Equal(t, tt.wantMsg, err.Error())
+			assert.Equal(t, tt.wantPermanent, oautherr.IsPermanentCredentialError(err))
+			assert.Equal(t, tt.wantRejected, oautherr.IsRejectedRefreshGrant(err))
+			assert.Equal(t, tt.wantRejected, errors.Is(err, ErrGrantRejected))
+
+			got, ok := errors.AsType[*oauth2.RetrieveError](err)
+			require.True(t, ok, "RetrieveError not in chain: %v", err)
+			assert.Equal(t, tt.err.ErrorCode, got.ErrorCode)
+			require.NotNil(t, got.Response)
+			assert.Equal(t, tt.err.Response.StatusCode, got.Response.StatusCode)
+			assert.Nil(t, got.Response.Request, "unwrapped cause must not reach the outgoing request")
+			assert.Empty(t, got.Body)
+			assert.NotContains(t, got.Error(), body, "unwrapped cause must not carry the response body")
+			assert.Equal(t, []byte(body), tt.err.Body, "caller's RetrieveError must not be mutated")
+			assert.NotNil(t, tt.err.Response.Request, "caller's Response must not be mutated")
+		})
+	}
+}
+
+// TestExchangeCodeForIdentity_KeepsRetrieveErrorInChain verifies that the
+// authorization code exchange, which shares formatOAuth2Error with refresh,
+// also keeps a scrubbed *oauth2.RetrieveError in its error chain.
+func TestExchangeCodeForIdentity_KeepsRetrieveErrorInChain(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		status        int
+		body          string
+		wantPermanent bool
+	}{
+		{name: "invalid_client", status: http.StatusUnauthorized, body: `{"error":"invalid_client"}`, wantPermanent: true},
+		{name: "503", status: http.StatusServiceUnavailable, body: `upstream down`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tt.wantPermanent {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			t.Cleanup(idp.Close)
+
+			provider, err := NewOAuth2Provider(&OAuth2Config{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:     "test-client",
+					ClientSecret: "test-secret",
+					RedirectURI:  "http://localhost:8080/callback",
+				},
+				AuthorizationEndpoint: idp.URL + "/authorize",
+				TokenEndpoint:         idp.URL + "/token",
+			})
+			require.NoError(t, err)
+
+			_, err = provider.ExchangeCodeForIdentity(context.Background(), "code", "verifier", "")
+			require.Error(t, err)
+			assert.Equal(t, tt.wantPermanent, oautherr.IsPermanentCredentialError(err), "err = %v", err)
+
+			got, ok := errors.AsType[*oauth2.RetrieveError](err)
+			require.True(t, ok, "RetrieveError not in chain: %v", err)
+			require.NotNil(t, got.Response)
+			assert.Equal(t, tt.status, got.Response.StatusCode)
+			assert.Nil(t, got.Response.Request)
+			assert.Empty(t, got.Body)
+		})
+	}
 }

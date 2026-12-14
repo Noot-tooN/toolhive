@@ -12,6 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
+	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 )
 
 // TestIdentityContext_StoreAndRetrieve verifies basic context storage and retrieval functionality.
@@ -118,20 +120,40 @@ func TestIdentityContext_Overwrite(t *testing.T) {
 	assert.Equal(t, "user2", retrieved.Subject)
 }
 
-// TestClaimsToIdentity_PopulatesPlatformUserID verifies that claimsToIdentity fills
+// TestAdmissionPolicyIdentity_PopulatesPlatformUserID verifies that AdmissionPolicy.Identity fills
 // PlatformUserID from the `sub` claim, giving storage layers that key on the canonical
 // platform user a single, documented place to read it.
-func TestClaimsToIdentity_PopulatesPlatformUserID(t *testing.T) {
+func TestAdmissionPolicyIdentity_PopulatesPlatformUserID(t *testing.T) {
 	t.Parallel()
-	id, err := claimsToIdentity(jwt.MapClaims{"sub": "user123"}, "tok")
+	id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: jwt.MapClaims{"sub": "user123"}, Raw: "tok"})
 	require.NoError(t, err)
 	assert.Equal(t, "user123", id.PlatformUserID)
 }
 
-// TestClaimsToIdentity_ParsesActClaim verifies that an RFC 8693 "act" claim is
+// TestAdmissionPolicyIdentity_StripsInternalClaims verifies that internal claims are
+// kept out of Identity.Claims while the caller's raw claims stay untouched.
+func TestAdmissionPolicyIdentity_StripsInternalClaims(t *testing.T) {
+	t.Parallel()
+
+	for _, key := range []string{claimnames.TokenSessionIDKey, claimnames.DelegatedAccessKey} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			raw := jwt.MapClaims{"sub": "user123", "aud": "api", key: "value"}
+
+			id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: raw, Raw: "tok"})
+			require.NoError(t, err)
+
+			assert.NotContains(t, id.Claims, key)
+			assert.Equal(t, "api", id.Claims["aud"])
+			assert.Contains(t, raw, key)
+		})
+	}
+}
+
+// TestAdmissionPolicyIdentity_ParsesActClaim verifies that an RFC 8693 "act" claim is
 // parsed into the identity's delegation chain (outermost actor first), and
 // that tokens without an act claim carry an empty chain.
-func TestClaimsToIdentity_ParsesActClaim(t *testing.T) {
+func TestAdmissionPolicyIdentity_ParsesActClaim(t *testing.T) {
 	t.Parallel()
 
 	t.Run("nested act claim", func(t *testing.T) {
@@ -145,7 +167,7 @@ func TestClaimsToIdentity_ParsesActClaim(t *testing.T) {
 			},
 		}
 
-		id, err := claimsToIdentity(claims, "tok")
+		id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: claims, Raw: "tok"})
 		require.NoError(t, err)
 
 		require.NotNil(t, id.DelegationChain)
@@ -158,21 +180,21 @@ func TestClaimsToIdentity_ParsesActClaim(t *testing.T) {
 
 	t.Run("no act claim", func(t *testing.T) {
 		t.Parallel()
-		id, err := claimsToIdentity(jwt.MapClaims{"sub": "user123"}, "tok")
+		id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: jwt.MapClaims{"sub": "user123"}, Raw: "tok"})
 		require.NoError(t, err)
 		assert.Nil(t, id.DelegationChain)
 	})
 
 	t.Run("nil act claim", func(t *testing.T) {
 		t.Parallel()
-		id, err := claimsToIdentity(jwt.MapClaims{"sub": "user123", "act": nil}, "tok")
+		id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: jwt.MapClaims{"sub": "user123", "act": nil}, Raw: "tok"})
 		require.NoError(t, err)
 		assert.Nil(t, id.DelegationChain)
 	})
 
 	t.Run("non-map act claim is surfaced as malformed, not silently dropped", func(t *testing.T) {
 		t.Parallel()
-		id, err := claimsToIdentity(jwt.MapClaims{"sub": "user123", "act": "agent-1"}, "tok")
+		id, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: jwt.MapClaims{"sub": "user123", "act": "agent-1"}, Raw: "tok"})
 		require.NoError(t, err)
 		require.NotNil(t, id.DelegationChain, "a malformed act must still produce a chain so the issue is visible")
 		assert.True(t, id.DelegationChain.Malformed)
@@ -205,8 +227,28 @@ func TestPlatformUserContext_StoreAndRetrieve(t *testing.T) {
 	assert.False(t, hasIdentity, "platform-user key must not read as an authenticated Identity")
 }
 
+func TestCanonicalUserContextInteroperability(t *testing.T) {
+	t.Parallel()
+
+	t.Run("server helper is readable through host helper", func(t *testing.T) {
+		t.Parallel()
+		ctx := serveridentity.WithCanonicalUser(context.Background(), "server-user")
+		got, ok := PlatformUserFromContext(ctx)
+		require.True(t, ok)
+		assert.Equal(t, "server-user", got)
+	})
+
+	t.Run("host helper is readable through server helper", func(t *testing.T) {
+		t.Parallel()
+		ctx := WithPlatformUser(context.Background(), "host-user")
+		got, ok := serveridentity.CanonicalUserFromContext(ctx)
+		require.True(t, ok)
+		assert.Equal(t, "host-user", got)
+	})
+}
+
 // TestCanonicalUserFromContext verifies the precedence storage relies on: the
-// dedicated platform-user key wins, the authenticated Identity's PlatformUserID is
+// dedicated canonical-user key wins, the authenticated Identity's PlatformUserID is
 // the fallback, and an empty PlatformUserID does not count as present.
 func TestCanonicalUserFromContext(t *testing.T) {
 	t.Parallel()
@@ -239,6 +281,18 @@ func TestCanonicalUserFromContext(t *testing.T) {
 			name:   "dedicated key wins over identity",
 			ctx:    WithPlatformUser(withIdentity("sub-1", "identity-user"), "key-user"),
 			wantID: "key-user",
+			wantOK: true,
+		},
+		{
+			name:   "direct empty key remains present and overrides identity",
+			ctx:    context.WithValue(withIdentity("sub-1", "identity-user"), serveridentity.CanonicalUserContextKey{}, ""),
+			wantID: "",
+			wantOK: true,
+		},
+		{
+			name:   "wrong type key is ignored in favor of identity",
+			ctx:    context.WithValue(withIdentity("sub-1", "identity-user"), serveridentity.CanonicalUserContextKey{}, 42),
+			wantID: "identity-user",
 			wantOK: true,
 		},
 		{

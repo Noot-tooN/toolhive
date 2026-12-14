@@ -9,7 +9,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/stacklok/toolhive/pkg/secrets/clients"
+	"github.com/stacklok/toolhive/pkg/secrets/clients/bitwarden"
 )
 
 const bitwardenReferencePrefix = "bws://"
@@ -20,7 +20,7 @@ var ErrBitwardenReadOnly = errors.New("bitwarden secrets manager is read-only; m
 // BitwardenManager reads static secrets through bws. OAuth and other generated
 // credentials must use a separate writable local provider.
 type BitwardenManager struct {
-	client *clients.BitwardenClient
+	client *bitwarden.Client
 }
 
 var _ Provider = (*BitwardenManager)(nil)

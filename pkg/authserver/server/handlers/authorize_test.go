@@ -6,7 +6,9 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -20,10 +22,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
+	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -180,6 +185,83 @@ func TestAuthorizeHandler_ClientNotFound(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "invalid_client")
 }
 
+func TestAuthorizeHandler_RejectsUnsafeRequestObject(t *testing.T) {
+	t.Parallel()
+
+	enc := base64.RawURLEncoding
+	compact := func(header, payload string) string {
+		return enc.EncodeToString([]byte(header)) + "." + enc.EncodeToString([]byte(payload)) + ".c2ln"
+	}
+	// One level past encoding/json's limit of 10000, and far below the depth
+	// that overflows go-jose v3, so a regression fails instead of crashing.
+	nestedClaims := `{"sub":"c1","x":` + strings.Repeat("[", 10000) + strings.Repeat("]", 10000) + `}`
+	queryWith := func(requestObject string) string {
+		return url.Values{
+			"client_id":     {testAuthClientID},
+			"redirect_uri":  {testAuthRedirectURI},
+			"response_type": {oauthproto.ResponseTypeCode},
+			"scope":         {"openid"},
+			"request":       {requestObject},
+		}.Encode()
+	}
+	embeddedJWK := queryWith(compact(`{"alg":"RS256","jwk":{"kty":"RSA"}}`, `{}`))
+	// A header that encodes to 4 characters over the limit (base64url
+	// lengths grow in steps of 4 for whole 3-byte groups).
+	const headerFixed = len(`{"alg":"RS256","kid":""}`)
+	longHeader := `{"alg":"RS256","kid":"` +
+		strings.Repeat("k", (oauthproto.MaxJWSHeaderLength+4)/4*3-headerFixed) + `"}`
+	require.Len(t, enc.EncodeToString([]byte(longHeader)), oauthproto.MaxJWSHeaderLength+4)
+
+	tests := []struct {
+		name      string
+		query     string
+		wantError string
+	}{
+		{name: "embedded jwk", query: embeddedJWK, wantError: "invalid_request_object"},
+		// ParseForm returns an error for the bad escape but keeps the pairs
+		// that parsed, and fosite later reads them from req.Form.
+		{
+			name:      "embedded jwk with a malformed pair elsewhere in the query",
+			query:     embeddedJWK + "&x=%zz",
+			wantError: "invalid_request_object",
+		},
+		// A header over the length limit makes the query longer than
+		// MaxAuthorizeQueryLength, so the query length check refuses it first.
+		{
+			name:      "protected header over the length limit",
+			query:     queryWith(compact(longHeader, `{}`)),
+			wantError: `"invalid_request"`,
+		},
+		// A request object nested past encoding/json's limit cannot fit in
+		// the query, so the query length check refuses it before the request
+		// object is decoded at all.
+		{
+			name:      "deeply nested claims",
+			query:     queryWith(compact(`{"alg":"RS256","kid":"k1"}`, nestedClaims)),
+			wantError: `"invalid_request"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, state, _ := handlerTestSetup(t)
+			req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+tt.query, nil)
+			rec := httptest.NewRecorder()
+
+			handler.AuthorizeHandler(rec, req)
+
+			// The request is answered directly rather than redirected: nothing
+			// about the client or redirect_uri has been validated yet.
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Empty(t, rec.Header().Get("Location"))
+			assert.Contains(t, rec.Body.String(), tt.wantError)
+			// fosite looks the client up before it parses a request object, so
+			// no lookup means fosite's go-jose v3 parser never saw the token.
+			assert.Zero(t, state.getClientCalls)
+		})
+	}
+}
+
 func TestAuthorizeRoutes_RejectsMultipartCIMDRequestBeforeLookup(t *testing.T) {
 	t.Parallel()
 
@@ -197,13 +279,7 @@ func TestAuthorizeRoutes_MultipartBackChannelOnlyAndUnknownClientsMatch(t *testi
 	t.Parallel()
 
 	handler, state, _ := handlerTestSetup(t)
-	client, err := registration.NewSPIFFEClient(
-		"spiffe-client",
-		[]string{"openid"},
-		[]string{"https://mcp.example.com"},
-		nil,
-	)
-	require.NoError(t, err)
+	client := spiffetest.Client(t)
 	state.clients[client.GetID()] = client
 
 	configured := httptest.NewRecorder()
@@ -255,14 +331,7 @@ func TestAuthorizeHandler_BackChannelOnlyClientsMatchMissingClient(t *testing.T)
 			name: "SPIFFE client",
 			client: func(t *testing.T) fosite.Client {
 				t.Helper()
-				client, err := registration.NewSPIFFEClient(
-					"spiffe-client",
-					[]string{"openid"},
-					[]string{"https://mcp.example.com"},
-					nil,
-				)
-				require.NoError(t, err)
-				return client
+				return spiffetest.Client(t)
 			},
 			explicitMarker: true,
 		},
@@ -313,6 +382,19 @@ func TestAuthorizeHandler_BackChannelOnlyClientsMatchMissingClient(t *testing.T)
 			assert.Equal(t, missing.Code, configured.Code)
 			assert.Equal(t, missing.Body.String(), configured.Body.String())
 			assert.Contains(t, configured.Body.String(), "invalid_client")
+
+			// A malformed request object must not distinguish the two either.
+			const badRequestObject = "&request=not-a-jws"
+			missingBadRequest := httptest.NewRecorder()
+			handler.AuthorizeHandler(missingBadRequest, httptest.NewRequest(http.MethodGet,
+				"/oauth/authorize?client_id=missing-client&redirect_uri=https://invalid.example/callback"+badRequestObject, nil))
+
+			configuredBadRequest := httptest.NewRecorder()
+			handler.AuthorizeHandler(configuredBadRequest, httptest.NewRequest(http.MethodGet,
+				"/oauth/authorize?client_id="+client.GetID()+"&redirect_uri=https://invalid.example/callback"+badRequestObject, nil))
+
+			assert.Equal(t, missingBadRequest.Code, configuredBadRequest.Code)
+			assert.Equal(t, missingBadRequest.Body.String(), configuredBadRequest.Body.String())
 		})
 	}
 }
@@ -323,7 +405,7 @@ func TestAuthorizeHandler_RedisLoadedDelegateClientMatchesMissingClient(t *testi
 	handler, _, _ := handlerTestSetup(t)
 	mr := miniredis.RunT(t)
 	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	stor := storage.NewRedisStorageWithClient(redisClient, "test:authorize:")
+	stor := storageredis.NewRedisStorageWithClient(redisClient, "test:authorize:")
 	t.Cleanup(func() { _ = stor.Close() })
 
 	client, err := registration.NewStaticDelegateClient(registration.Config{
@@ -442,10 +524,13 @@ func TestAuthorizeHandler_PlainChallengeMethodAcceptedButValidatedAtToken(t *tes
 func TestAuthorizeHandler_ResourceSelection(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name      string
-		allowed   []string
-		resources []string
-		want      string
+		name            string
+		allowed         []string
+		clientAudiences []string // nil means the client holds the same list as allowed
+		resources       []string
+		strategy        fosite.AudienceMatchingStrategy // nil keeps the handler's default
+		want            string
+		wantDescription string
 	}{
 		{name: "sole default", allowed: []string{"https://api.example.com"}, want: "https://api.example.com"},
 		{name: "explicit", allowed: []string{"https://api.example.com", "https://other.example.com"}, resources: []string{"https://other.example.com"}, want: "https://other.example.com"},
@@ -455,11 +540,62 @@ func TestAuthorizeHandler_ResourceSelection(t *testing.T) {
 		{name: "empty", allowed: []string{"https://api.example.com"}, resources: []string{""}},
 		{name: "unknown", allowed: []string{"https://api.example.com"}, resources: []string{"https://other.example.com"}},
 		{name: "malformed", allowed: []string{"https://api.example.com", "relative"}, resources: []string{"relative"}},
+		{
+			name:            "outside client audiences",
+			allowed:         []string{"https://api.example.com", "https://other.example.com"},
+			clientAudiences: []string{"https://api.example.com"},
+			resources:       []string{"https://other.example.com"},
+			wantDescription: "not permitted to request resource",
+		},
+		{
+			name:            "path below the client audience",
+			allowed:         []string{"https://api.example.com/v1"},
+			clientAudiences: []string{"https://api.example.com"},
+			resources:       []string{"https://api.example.com/v1"},
+			want:            "https://api.example.com/v1",
+		},
+		{
+			name:            "sibling of the client audience path",
+			allowed:         []string{"https://api.example.com/v1x"},
+			clientAudiences: []string{"https://api.example.com/v1"},
+			resources:       []string{"https://api.example.com/v1x"},
+			wantDescription: "not permitted to request resource",
+		},
+		{
+			name:            "client without audiences",
+			allowed:         []string{"https://api.example.com"},
+			clientAudiences: []string{},
+			wantDescription: "not permitted to request resource",
+		},
+		{
+			// The default path-prefix strategy accepts this resource (see "path below
+			// the client audience"); exact matching does not.
+			name:            "configured audience strategy is applied",
+			allowed:         []string{"https://api.example.com/v1"},
+			clientAudiences: []string{"https://api.example.com"},
+			resources:       []string{"https://api.example.com/v1"},
+			strategy:        fosite.ExactAudienceMatchingStrategy,
+			wantDescription: "not permitted to request resource",
+		},
+		{
+			name:            "defaulted resource outside client",
+			allowed:         []string{"https://api.example.com"},
+			clientAudiences: []string{"https://other.example.com"},
+			wantDescription: "not permitted to request resource",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			handler, state, upstream := handlerTestSetup(t)
 			handler.config.AllowedAudiences = tt.allowed
+			if tt.strategy != nil {
+				handler.config.AudienceMatchingStrategy = tt.strategy
+			}
+			clientAudiences := tt.clientAudiences
+			if clientAudiences == nil {
+				clientAudiences = tt.allowed
+			}
+			state.clients[testAuthClientID].(*fosite.DefaultClient).Audience = clientAudiences
 			params := url.Values{
 				"client_id": {testAuthClientID}, "redirect_uri": {testAuthRedirectURI},
 				"response_type": {"code"}, "state": {"client-state"},
@@ -473,6 +609,11 @@ func TestAuthorizeHandler_ResourceSelection(t *testing.T) {
 			if tt.want == "" {
 				assert.Equal(t, http.StatusSeeOther, rec.Code)
 				assert.Contains(t, rec.Header().Get("Location"), "error=invalid_target")
+				if tt.wantDescription != "" {
+					location, err := url.Parse(rec.Header().Get("Location"))
+					require.NoError(t, err)
+					assert.Contains(t, location.Query().Get("error_description"), tt.wantDescription)
+				}
 				assert.Empty(t, upstream.capturedState)
 				assert.Empty(t, state.pendingAuths)
 				return
@@ -530,6 +671,68 @@ func TestNewHandler_ErrorsOnDuplicateUpstreamNames(t *testing.T) {
 	_, err := NewHandler(nil, oauth2Config, stor, upstreams)
 	require.Error(t, err, "NewHandler should reject duplicate upstream names")
 	assert.ErrorContains(t, err, "duplicate upstream name")
+}
+
+// TestAuthorizeHandler_AuthorizationURLError pins how a failure to build the
+// upstream authorization URL reaches the client: an unavailable optional
+// upstream is temporarily_unavailable naming the upstream, anything else a
+// server_error. Either way the pending authorization is removed.
+func TestAuthorizeHandler_AuthorizationURLError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		authURLErr    error
+		wantError     string
+		wantInMessage string
+	}{
+		{
+			name:       "generic failure is a server error",
+			authURLErr: errors.New("authorization URL error"),
+			wantError:  "server_error",
+		},
+		{
+			name:          "unavailable upstream is temporarily unavailable",
+			authURLErr:    fmt.Errorf("upstream %q: %w", "test-upstream", upstream.ErrUpstreamUnavailable),
+			wantError:     "temporarily_unavailable",
+			wantInMessage: "test-upstream",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, mockUpstream := handlerTestSetup(t)
+			mockUpstream.authURLErr = tt.authURLErr
+
+			params := url.Values{
+				"client_id":             {testAuthClientID},
+				"redirect_uri":          {testAuthRedirectURI},
+				"response_type":         {"code"},
+				"state":                 {"client-state"},
+				"code_challenge":        {"challenge123"},
+				"code_challenge_method": {"S256"},
+				"scope":                 {"openid"},
+			}
+			req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+params.Encode(), nil)
+			rec := httptest.NewRecorder()
+
+			handler.AuthorizeHandler(rec, req)
+			rec = approveConsent(t, handler, rec)
+
+			require.Equal(t, http.StatusSeeOther, rec.Code)
+			redirect, err := url.Parse(rec.Header().Get("Location"))
+			require.NoError(t, err)
+			assert.True(t, strings.HasPrefix(redirect.String(), testAuthRedirectURI),
+				"the error goes back to the client, not to the upstream")
+			assert.Equal(t, tt.wantError, redirect.Query().Get("error"))
+			assert.Equal(t, "client-state", redirect.Query().Get("state"))
+			if tt.wantInMessage != "" {
+				assert.Contains(t, redirect.Query().Get("error_description"), tt.wantInMessage)
+			}
+			assert.Empty(t, storState.pendingAuths, "the pending authorization must be removed")
+		})
+	}
 }
 
 func TestAuthorizeHandler_RedirectsToUpstream(t *testing.T) {

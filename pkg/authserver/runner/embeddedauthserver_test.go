@@ -9,9 +9,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,18 +31,23 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
+	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
 
 func TestCreateKeyProvider(t *testing.T) {
@@ -578,6 +587,7 @@ func TestBuildPureOAuth2Config(t *testing.T) {
 			OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
 				AuthorizationEndpoint: "https://example.com/authorize",
 				TokenEndpoint:         "https://example.com/token",
+				Issuer:                "https://example.com",
 				ClientID:              "my-client-id",
 				ClientSecretFile:      secretFile,
 				RedirectURI:           "https://my-app.com/callback",
@@ -594,6 +604,7 @@ func TestBuildPureOAuth2Config(t *testing.T) {
 
 		assert.Equal(t, "https://example.com/authorize", cfg.AuthorizationEndpoint)
 		assert.Equal(t, "https://example.com/token", cfg.TokenEndpoint)
+		assert.Equal(t, "https://example.com", cfg.Issuer)
 		assert.Equal(t, "my-client-id", cfg.ClientID)
 		assert.Equal(t, "my-client-secret", cfg.ClientSecret)
 		assert.Empty(t, cfg.TokenEndpointAuthMethod)
@@ -1052,6 +1063,40 @@ func TestNewEmbeddedAuthServer(t *testing.T) {
 		assert.Nil(t, server)
 	})
 
+	t.Run("subject identifier audience outside allowed audiences returns error", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := createMinimalValidConfig()
+
+		server, err := NewEmbeddedAuthServer(context.Background(), cfg,
+			WithSubjectIdentifierAudiences([]string{"https://other.example.com"}))
+		require.ErrorContains(t, err, "subject identifier audience")
+		assert.Nil(t, server)
+	})
+
+	t.Run("subject identifier audience within allowed audiences creates server", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := createMinimalValidConfig()
+
+		server, err := NewEmbeddedAuthServer(context.Background(), cfg,
+			WithSubjectIdentifierAudiences([]string{"https://mcp.example.com"}))
+		require.NoError(t, err)
+		require.NoError(t, server.Close())
+	})
+
+	// This rejection is the case that proves the option reaches Config.Validate.
+	t.Run("unsupported access token type returns error", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := createMinimalValidConfig()
+
+		server, err := NewEmbeddedAuthServer(context.Background(), cfg,
+			WithAccessTokenType("application/at+jwt"))
+		require.ErrorContains(t, err, "unsupported access token type")
+		assert.Nil(t, server)
+	})
+
 	t.Run("missing allowed audiences returns error", func(t *testing.T) {
 		t.Parallel()
 
@@ -1062,6 +1107,36 @@ func TestNewEmbeddedAuthServer(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, server)
 	})
+
+	// The operator, vMCP and thv all reach the upstream through this RunConfig
+	// field, so this pins the userinfo scheme rule for every caller.
+	for _, tc := range []struct {
+		name              string
+		insecureAllowHTTP bool
+		wantErr           string
+	}{
+		{name: "plain-HTTP userinfo endpoint passes with upstream insecure_allow_http", insecureAllowHTTP: true},
+		{name: "plain-HTTP userinfo endpoint without upstream insecure_allow_http returns error", wantErr: "invalid userinfo config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := createMinimalValidConfig()
+			cfg.Upstreams[0].OAuth2Config.UserInfo = &authserver.UserInfoRunConfig{
+				EndpointURL: "http://identity-shim.default.svc.cluster.local/userinfo",
+			}
+			cfg.Upstreams[0].OAuth2Config.InsecureAllowHTTP = tc.insecureAllowHTTP
+
+			server, err := NewEmbeddedAuthServer(context.Background(), cfg)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.NoError(t, server.Close())
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Nil(t, server)
+		})
+	}
 }
 
 func TestWithConsentExemptClientIDsCopiesAndReplaces(t *testing.T) {
@@ -1079,6 +1154,33 @@ func TestWithConsentExemptClientIDsCopiesAndReplaces(t *testing.T) {
 	secondIDs[0] = "also-mutated-client"
 	options = resolveEmbeddedAuthServerOptions([]EmbeddedAuthServerOption{firstOption, secondOption})
 	assert.Equal(t, []string{"second-client"}, options.consentExemptClientIDs)
+}
+
+func TestWithSubjectIdentifierAudiencesCopiesAndReplaces(t *testing.T) {
+	t.Parallel()
+
+	first := []string{"https://first.example.com"}
+	firstOption := WithSubjectIdentifierAudiences(first)
+	first[0] = "https://mutated.example.com"
+
+	options := resolveEmbeddedAuthServerOptions([]EmbeddedAuthServerOption{firstOption})
+	require.Equal(t, []string{"https://first.example.com"}, options.subjectIdentifierAudiences)
+
+	second := []string{"https://second.example.com"}
+	secondOption := WithSubjectIdentifierAudiences(second)
+	second[0] = "https://also-mutated.example.com"
+	options = resolveEmbeddedAuthServerOptions([]EmbeddedAuthServerOption{firstOption, secondOption})
+	assert.Equal(t, []string{"https://second.example.com"}, options.subjectIdentifierAudiences)
+}
+
+func TestWithAccessTokenTypeReplacesValue(t *testing.T) {
+	t.Parallel()
+
+	options := resolveEmbeddedAuthServerOptions([]EmbeddedAuthServerOption{
+		WithAccessTokenType("at+jwt"),
+		WithAccessTokenType("JWT"),
+	})
+	assert.Equal(t, "JWT", options.accessTokenType)
 }
 
 func TestRunConfigAndResolvedConfigShareConsentPolicyValidation(t *testing.T) {
@@ -1160,6 +1262,7 @@ func TestEmbeddedAuthServerConsentOptionConstructors(t *testing.T) {
 		t.Parallel()
 
 		baseStorage := storage.NewMemoryStorage()
+		t.Cleanup(func() { require.NoError(t, baseStorage.Close()) })
 		tracker := &closeTrackingDCRStorage{
 			closeTrackingStorage: &closeTrackingStorage{Storage: baseStorage},
 			DCRCredentialStore:   baseStorage,
@@ -1171,14 +1274,15 @@ func TestEmbeddedAuthServerConsentOptionConstructors(t *testing.T) {
 			WithConsentExemptClientIDs([]string{"missing-client"}),
 		)
 		require.ErrorContains(t, err, "failed to resolve consent-exempt client")
-		assert.Equal(t, int32(1), tracker.closeCount.Load(), "failed construction must close caller-supplied storage")
+		assert.Zero(t, tracker.closeCount.Load(), "failed construction must preserve caller-supplied storage")
 	})
 
-	t.Run("storage constructor transfers ownership on success", func(t *testing.T) {
+	t.Run("storage constructor borrows on success", func(t *testing.T) {
 		t.Parallel()
 
 		ctx := context.Background()
 		baseStorage := storage.NewMemoryStorage()
+		t.Cleanup(func() { require.NoError(t, baseStorage.Close()) })
 		client := &fosite.DefaultClient{
 			ID:            "exempt-client",
 			Secret:        []byte("test-secret"),
@@ -1200,7 +1304,13 @@ func TestEmbeddedAuthServerConsentOptionConstructors(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.NoError(t, server.Close())
-		assert.Equal(t, int32(1), tracker.closeCount.Load())
+		require.NoError(t, server.Close())
+		assert.Zero(t, tracker.closeCount.Load())
+		_, err = baseStorage.GetClient(ctx, "exempt-client")
+		require.NoError(t, err)
+		replacement, err := NewEmbeddedAuthServerWithStorage(ctx, minimalRunnerConsentConfig("https://auth.example.com"), tracker)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, replacement.Close()) })
 	})
 }
 
@@ -1237,10 +1347,69 @@ func TestConsentPolicyRejectsBeforeUpstreamDiscovery(t *testing.T) {
 	assert.Zero(t, requestCount.Load(), "NewEmbeddedAuthServer must reject invalid policy before storage creation and DCR discovery")
 
 	tracker := &closeTrackingStorage{Storage: storage.NewMemoryStorage()}
+	t.Cleanup(func() { require.NoError(t, tracker.Storage.Close()) })
 	_, err = NewEmbeddedAuthServerWithStorage(context.Background(), cfg, tracker, invalidOption)
 	require.ErrorContains(t, err, "URL-shaped ID")
 	assert.Zero(t, requestCount.Load(), "storage constructor must reject invalid policy before DCR discovery")
-	assert.Equal(t, int32(1), tracker.closeCount.Load(), "supplied storage remains owned and is closed on early validation failure")
+	assert.Zero(t, tracker.closeCount.Load(), "supplied storage is borrowed even on early validation failure")
+}
+
+func TestIDJAGSubjectClaimsRejectBeforeUpstreamRegistration(t *testing.T) {
+	t.Parallel()
+
+	var requestCount atomic.Int32
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(upstreamServer.Close)
+
+	secretFile := filepath.Join(t.TempDir(), "secret")
+	require.NoError(t, os.WriteFile(secretFile, []byte("0123456789abcdef0123456789abcdef"), 0o600))
+
+	cfg := &authserver.RunConfig{
+		SchemaVersion:    authserver.CurrentSchemaVersion,
+		Issuer:           "https://as1.example.com",
+		ScopesSupported:  []string{"openid", "offline_access"},
+		AllowedAudiences: []string{"https://mcp.example.com", "https://broker.example.com/api"},
+		Upstreams: []authserver.UpstreamRunConfig{{
+			Name: "dcr-upstream",
+			Type: authserver.UpstreamProviderTypeOAuth2,
+			OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+				AuthorizationEndpoint: upstreamServer.URL + "/authorize",
+				TokenEndpoint:         upstreamServer.URL + "/token",
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					DiscoveryURL: upstreamServer.URL + "/.well-known/oauth-authorization-server",
+				},
+			},
+		}},
+		DelegateClients: []authserver.DelegateClientRunConfig{{
+			ClientID:         "broker",
+			ClientSecretFile: secretFile,
+			Scopes:           []string{"openid"},
+			Audiences:        []string{"https://mcp.example.com"},
+			TokenExchange: &authserver.DelegateClientTokenExchange{
+				SelfIssuedSubjectTokens: authserver.SelfIssuedSubjectTokensRestricted,
+				AllowedSourceClients:    []string{"mcp-client"},
+				SubjectTokenAudiences:   []string{"https://broker.example.com/api"},
+				ExchangeRefreshTokens:   &authserver.DelegateClientExchangeRefreshTokens{IDJAGMaxLifetime: "12h"},
+				IDJAG: &authserver.DelegateClientIDJAG{Targets: []authserver.DelegateClientIDJAGTarget{{
+					Issuer:                "https://as2.example.com",
+					ClientID:              "broker-at-as2",
+					Resources:             []string{"https://gw.example.com/mcp"},
+					RequiredSubjectClaims: []string{"sub_id"},
+				}}},
+			},
+		}},
+	}
+
+	tracker := &closeTrackingStorage{Storage: storage.NewMemoryStorage()}
+	_, err := NewEmbeddedAuthServerWithStorage(context.Background(), cfg, tracker)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "required_subject_claims needs every token_exchange.subject_token_audiences entry")
+	assert.ErrorContains(t, err, "set through the WithSubjectIdentifierAudiences option")
+	assert.Zero(t, requestCount.Load(), "an unsatisfiable required_subject_claims must be refused before upstream DCR")
+	assert.Zero(t, tracker.closeCount.Load(), "supplied storage is borrowed even on early validation failure")
 }
 
 func minimalRunnerConsentConfig(issuer string) *authserver.RunConfig {
@@ -1258,6 +1427,240 @@ func minimalRunnerConsentConfig(issuer string) *authserver.RunConfig {
 				RedirectURI:           issuer + "/oauth/callback",
 			},
 		}},
+	}
+}
+
+func TestEmbeddedAuthServer_AuthorizationDetailsRegistryReachability(t *testing.T) {
+	t.Parallel()
+
+	registry, err := authorizationdetails.New(map[string]authorizationdetails.Type{
+		"example": {
+			GrantTypes: []string{oauthproto.GrantTypeTokenExchange},
+			Grant: func(_ context.Context, req authorizationdetails.Request) (authorizationdetails.Result, error) {
+				return authorizationdetails.Result{Entries: req.Entries}, nil
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	constructors := []struct {
+		name      string
+		construct func(*testing.T, context.Context, *authserver.RunConfig, ...EmbeddedAuthServerOption) (*EmbeddedAuthServer, error)
+	}{
+		{
+			name: "NewEmbeddedAuthServer",
+			construct: func(
+				_ *testing.T, ctx context.Context, cfg *authserver.RunConfig, opts ...EmbeddedAuthServerOption,
+			) (*EmbeddedAuthServer, error) {
+				return NewEmbeddedAuthServer(ctx, cfg, opts...)
+			},
+		},
+		{
+			name: "NewEmbeddedAuthServerWithStorage",
+			construct: func(
+				t *testing.T, ctx context.Context, cfg *authserver.RunConfig, opts ...EmbeddedAuthServerOption,
+			) (*EmbeddedAuthServer, error) {
+				t.Helper()
+				stor := storage.NewMemoryStorage()
+				t.Cleanup(func() { require.NoError(t, stor.Close()) })
+				return NewEmbeddedAuthServerWithStorage(ctx, cfg, stor, opts...)
+			},
+		},
+	}
+
+	cases := []struct {
+		name   string
+		grants *authserver.InboundGrantsRunConfig
+		// refused rows use an OIDC upstream whose discovery endpoint counts requests.
+		refused        bool
+		trustedIssuers []tokenexchange.TrustedIssuer
+	}{
+		{
+			// An explicit, empty inbound grants block leaves token exchange off.
+			name:    "token exchange off",
+			grants:  &authserver.InboundGrantsRunConfig{},
+			refused: true,
+		},
+		{
+			// No inbound grants block keeps the legacy default: token exchange on.
+			name:   "token exchange on by default",
+			grants: nil,
+		},
+		{
+			name: "token exchange on explicitly",
+			grants: &authserver.InboundGrantsRunConfig{
+				TokenExchange: &authserver.TokenExchangeInboundGrantRunConfig{},
+			},
+		},
+		{
+			// ID-JAG redemption reads the registry for the claim.
+			name:           "token exchange off, ID-JAG redemption on",
+			grants:         jwtBearerOnlyGrants(tokenexchange.JWTBearerAssertionTypeIDJAG),
+			trustedIssuers: jwtBearerTrustedIssuers(),
+		},
+		{
+			// The plain RFC 7523 grant refuses the claim and never reads the
+			// registry.
+			name:           "token exchange off, plain JWT-bearer grant only",
+			grants:         jwtBearerOnlyGrants(tokenexchange.JWTBearerAssertionTypeJWTBearer),
+			trustedIssuers: jwtBearerTrustedIssuers(),
+			refused:        true,
+		},
+	}
+
+	for _, ctor := range constructors {
+		for _, tc := range cases {
+			t.Run(ctor.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				var discoveryRequests atomic.Int32
+				upstreamServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+					discoveryRequests.Add(1)
+				}))
+				t.Cleanup(upstreamServer.Close)
+
+				upstream := authserver.UpstreamRunConfig{
+					Name: "test-upstream",
+					Type: authserver.UpstreamProviderTypeOAuth2,
+					OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+						AuthorizationEndpoint: "https://example.com/authorize",
+						TokenEndpoint:         "https://example.com/token",
+						ClientID:              "test-client-id",
+						RedirectURI:           "http://localhost:8080/oauth/callback",
+					},
+				}
+				if tc.refused {
+					upstream = authserver.UpstreamRunConfig{
+						Name: "test-upstream",
+						Type: authserver.UpstreamProviderTypeOIDC,
+						OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+							IssuerURL:         upstreamServer.URL,
+							ClientID:          "test-client-id",
+							RedirectURI:       "http://localhost:8080/oauth/callback",
+							InsecureAllowHTTP: true,
+						},
+					}
+				}
+				cfg := &authserver.RunConfig{
+					SchemaVersion:    authserver.CurrentSchemaVersion,
+					Issuer:           "http://localhost:8080",
+					Upstreams:        []authserver.UpstreamRunConfig{upstream},
+					AllowedAudiences: []string{"https://mcp.example.com"},
+					InboundGrants:    tc.grants,
+					TrustedIssuers:   tc.trustedIssuers,
+				}
+
+				server, err := ctor.construct(t, context.Background(), cfg, WithAuthorizationDetailsRegistry(registry))
+				if !tc.refused {
+					require.NoError(t, err)
+					require.NotNil(t, server)
+					t.Cleanup(func() { _ = server.Close() })
+					return
+				}
+				require.ErrorIs(t, err, authserver.ErrAuthorizationDetailsRegistryUnreachable)
+				assert.Nil(t, server)
+				assert.ErrorContains(t, err, "authorization details registry requires token exchange or ID-JAG redemption to be enabled")
+				assert.Zero(t, discoveryRequests.Load(), "the check must run before upstream discovery")
+			})
+		}
+	}
+}
+
+// jwtBearerOnlyGrants enables the JWT-bearer grant for the trusted issuer
+// "idp", accepting the given assertion types, and leaves token exchange off.
+func jwtBearerOnlyGrants(types ...tokenexchange.JWTBearerAssertionType) *authserver.InboundGrantsRunConfig {
+	return &authserver.InboundGrantsRunConfig{
+		JWTBearer: &authserver.JWTBearerInboundGrantRunConfig{
+			IssuerPolicies: []authserver.JWTBearerIssuerPolicyRunConfig{{
+				IssuerRef:              "idp",
+				MaxAssertionAge:        "5m",
+				AcceptedAssertionTypes: types,
+				SubjectBindings: []tokenexchange.JWTBearerSubjectBinding{{
+					Subject:          "workload",
+					AllowedResources: []string{"https://mcp.example.com"},
+				}},
+			}},
+		},
+	}
+}
+
+func jwtBearerTrustedIssuers() []tokenexchange.TrustedIssuer {
+	return []tokenexchange.TrustedIssuer{{Name: "idp", IssuerURL: "https://idp.example.com"}}
+}
+
+// TestValidateAuthorizationDetailsRegistryForRunConfig pins the early check in
+// NewEmbeddedAuthServer on its own: the constructor test above would still pass
+// without it, because newEmbeddedAuthServerWithStorage refuses the same config
+// later, after storage has been created.
+func TestValidateAuthorizationDetailsRegistryForRunConfig(t *testing.T) {
+	t.Parallel()
+
+	registry, err := authorizationdetails.New(map[string]authorizationdetails.Type{
+		"example": {
+			GrantTypes: []string{oauthproto.GrantTypeTokenExchange},
+			Grant: func(_ context.Context, req authorizationdetails.Request) (authorizationdetails.Result, error) {
+				return authorizationdetails.Result{Entries: req.Entries}, nil
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name           string
+		registry       *authorizationdetails.Registry
+		grants         *authserver.InboundGrantsRunConfig
+		trustedIssuers []tokenexchange.TrustedIssuer
+		wantErr        error
+	}{
+		{
+			name:     "registry with token exchange off is refused",
+			registry: registry,
+			grants:   &authserver.InboundGrantsRunConfig{},
+			wantErr:  authserver.ErrAuthorizationDetailsRegistryUnreachable,
+		},
+		{
+			name:     "registry with token exchange on by default passes",
+			registry: registry,
+		},
+		{
+			name:     "registry with token exchange on explicitly passes",
+			registry: registry,
+			grants: &authserver.InboundGrantsRunConfig{
+				TokenExchange: &authserver.TokenExchangeInboundGrantRunConfig{},
+			},
+		},
+		{
+			name:           "registry with token exchange off and ID-JAG redemption on passes",
+			registry:       registry,
+			grants:         jwtBearerOnlyGrants(tokenexchange.JWTBearerAssertionTypeIDJAG),
+			trustedIssuers: jwtBearerTrustedIssuers(),
+		},
+		{
+			name:           "registry with token exchange off and only the plain JWT-bearer grant is refused",
+			registry:       registry,
+			grants:         jwtBearerOnlyGrants(tokenexchange.JWTBearerAssertionTypeJWTBearer),
+			trustedIssuers: jwtBearerTrustedIssuers(),
+			wantErr:        authserver.ErrAuthorizationDetailsRegistryUnreachable,
+		},
+		{
+			name:   "no registry with token exchange off passes",
+			grants: &authserver.InboundGrantsRunConfig{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := minimalRunnerConsentConfig("http://localhost:8080")
+			cfg.InboundGrants = tt.grants
+			cfg.TrustedIssuers = tt.trustedIssuers
+			err := validateAuthorizationDetailsRegistryForRunConfig(
+				cfg, embeddedAuthServerOptions{authorizationDetailsRegistry: tt.registry})
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
 	}
 }
 
@@ -1298,6 +1701,80 @@ func TestEmbeddedAuthServer_KeyProvider(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotEmpty(t, pubKeys, "KeyProvider should have at least one public key")
 	})
+}
+
+// TestBuildUpstreamConfigs_CopiesDisplayName drives buildUpstreamConfigs, which runs
+// validateUpstreamRunConfig, so the runner's upstream validation is shown to never
+// reject a display name. The label is copied through unchanged for both upstream
+// types; sanitizing happens only when the consent page renders it.
+func TestBuildUpstreamConfigs_CopiesDisplayName(t *testing.T) {
+	t.Parallel()
+
+	upstreams := []authserver.UpstreamRunConfig{
+		{
+			Name: "okta", Type: authserver.UpstreamProviderTypeOIDC,
+			OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+				IssuerURL: "https://okta.example.com", ClientID: "c", RedirectURI: "http://localhost:8080/callback",
+			},
+		},
+		{
+			Name: "okta", Type: authserver.UpstreamProviderTypeOAuth2,
+			OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+				AuthorizationEndpoint: "https://okta.example.com/authorize", TokenEndpoint: "https://okta.example.com/token",
+				ClientID: "c", RedirectURI: "http://localhost:8080/callback",
+			},
+		},
+	}
+	displayNames := map[string]string{
+		"plain":           "Acme Okta",
+		"control runes":   "Acme\u202e\u200b\nOkta",
+		"whitespace only": " \t ",
+		"html":            "<script>alert(1)</script>",
+		"very long":       strings.Repeat("é", 1000),
+	}
+	for _, rc := range upstreams {
+		for name, displayName := range displayNames {
+			t.Run(string(rc.Type)+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				rc := rc
+				rc.DisplayName = displayName
+				got, _, err := buildUpstreamConfigs(context.Background(), []authserver.UpstreamRunConfig{rc},
+					"http://localhost:8080", newMemoryDCRStore(t), false)
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				assert.Equal(t, "okta", got[0].Name)
+				assert.Equal(t, displayName, got[0].DisplayName)
+			})
+		}
+	}
+}
+
+func TestBuildUpstreamConfigs_CopiesRequired(t *testing.T) {
+	t.Parallel()
+
+	optional, required := false, true
+	for name, value := range map[string]*bool{"unset": nil, "true": &required, "false": &optional} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			oidc := func(name string, required *bool) authserver.UpstreamRunConfig {
+				return authserver.UpstreamRunConfig{
+					Name: name, Type: authserver.UpstreamProviderTypeOIDC, Required: required,
+					OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+						IssuerURL: "https://" + name + ".example.com", ClientID: "c",
+						RedirectURI: "http://localhost:8080/callback",
+					},
+				}
+			}
+			// A required first upstream keeps the list valid when required is false.
+			upstreams := []authserver.UpstreamRunConfig{oidc("primary", nil), oidc("okta", value)}
+			got, _, err := buildUpstreamConfigs(context.Background(), upstreams,
+				"http://localhost:8080", newMemoryDCRStore(t), false)
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+			assert.Nil(t, got[0].Required)
+			assert.Equal(t, value, got[1].Required)
+		})
+	}
 }
 
 func TestBuildUpstreamConfig(t *testing.T) {
@@ -1704,298 +2181,6 @@ func TestCreateStorage(t *testing.T) {
 
 }
 
-// TestConvertRedisRunConfig covers the runner-owned conversion steps: nil
-// guard and ACL credential resolution. Connection-mode topology validation is
-// owned by the shared toolhive-core redis package and exercised in its tests.
-func TestConvertRedisRunConfig(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil config returns error", func(t *testing.T) {
-		t.Parallel()
-		_, err := convertRedisRunConfig(nil)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "redis config is required")
-	})
-
-	t.Run("nil ACL user config resolves to no-auth", func(t *testing.T) {
-		t.Parallel()
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "test:",
-			// No ACLUserConfig: a no-auth connection to an unauthenticated Redis.
-		})
-		require.NoError(t, err)
-		assert.Empty(t, cfg.Username)
-		assert.Empty(t, cfg.Password)
-	})
-
-	t.Run("unset username env var returns error", func(t *testing.T) {
-		t.Parallel()
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "test:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "NONEXISTENT_REDIS_USER_VAR_12345",
-				PasswordEnvVar: "NONEXISTENT_REDIS_PASS_VAR_12345",
-			},
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to resolve Redis username")
-	})
-
-	t.Run("aclUser auth type with nil ACL config returns error", func(t *testing.T) {
-		t.Parallel()
-		// AuthType declares authenticated intent; a nil ACLUserConfig alongside
-		// it is a misconfiguration, not a no-auth request, and must fail loudly
-		// rather than silently downgrade to unauthenticated.
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "test:",
-			AuthType:  storage.AuthTypeACLUser,
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "requires acl_user_config")
-	})
-
-	t.Run("populated ACL config with unset password env var returns actionable error", func(t *testing.T) {
-		t.Parallel()
-		// A populated block with no password_env_var must return the same
-		// actionable guidance as the empty-resolved-password case, not
-		// resolveEnvVar's generic "environment variable name is empty".
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "test:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				PasswordEnvVar: "", // populated block, but no password source
-			},
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no password_env_var")
-		assert.Contains(t, err.Error(), "omit acl_user_config for a no-auth connection")
-	})
-}
-
-// TestConvertRedisRunConfig_WithEnvVars tests convertRedisRunConfig with environment variables.
-// These subtests use t.Setenv which is incompatible with t.Parallel.
-func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
-	t.Run("valid config with env vars resolves correctly", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_CONV", "myuser")
-		t.Setenv("TEST_REDIS_PASS_CONV", "mypass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "thv:auth:ns:name:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"10.0.0.1:26379", "10.0.0.2:26379"},
-				DB:            3,
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_CONV",
-				PasswordEnvVar: "TEST_REDIS_PASS_CONV",
-			},
-			DialTimeout:  "10s",
-			ReadTimeout:  "5s",
-			WriteTimeout: "3s",
-		})
-		require.NoError(t, err)
-
-		require.NotNil(t, cfg.SentinelConfig)
-		assert.Equal(t, "mymaster", cfg.SentinelConfig.MasterName)
-		assert.Equal(t, []string{"10.0.0.1:26379", "10.0.0.2:26379"}, cfg.SentinelConfig.SentinelAddrs)
-		assert.Equal(t, 3, cfg.DB)
-		assert.Equal(t, "myuser", cfg.Username)
-		assert.Equal(t, "mypass", cfg.Password)
-		assert.Equal(t, 10*time.Second, cfg.DialTimeout)
-		assert.Equal(t, 5*time.Second, cfg.ReadTimeout)
-		assert.Equal(t, 3*time.Second, cfg.WriteTimeout)
-	})
-
-	t.Run("invalid timeout duration returns error", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_TO", "myuser")
-		t.Setenv("TEST_REDIS_PASS_TO", "mypass")
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "test:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_TO",
-				PasswordEnvVar: "TEST_REDIS_PASS_TO",
-			},
-			DialTimeout: "not-a-duration",
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid dial timeout")
-	})
-
-	t.Run("zero timeouts use defaults from RedisConfig", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_ZT", "myuser")
-		t.Setenv("TEST_REDIS_PASS_ZT", "mypass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "test:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_ZT",
-				PasswordEnvVar: "TEST_REDIS_PASS_ZT",
-			},
-			// No timeouts set — should remain zero, defaults applied by NewRedisStorage
-		})
-		require.NoError(t, err)
-		assert.Zero(t, cfg.DialTimeout)
-		assert.Zero(t, cfg.ReadTimeout)
-		assert.Zero(t, cfg.WriteTimeout)
-	})
-
-	t.Run("standalone addr, no sentinel config", func(t *testing.T) {
-		t.Setenv("TOOLHIVE_AUTH_SERVER_REDIS_USERNAME", "user")
-		t.Setenv("TOOLHIVE_AUTH_SERVER_REDIS_PASSWORD", "pass")
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr: "redis.example.com:6379",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TOOLHIVE_AUTH_SERVER_REDIS_USERNAME",
-				PasswordEnvVar: "TOOLHIVE_AUTH_SERVER_REDIS_PASSWORD",
-			},
-			KeyPrefix: "thv:auth:ns:name:",
-		})
-		require.NoError(t, err)
-		assert.Equal(t, "redis.example.com:6379", cfg.Addr)
-		assert.Nil(t, cfg.SentinelConfig)
-	})
-
-	t.Run("empty UsernameEnvVar uses legacy password-only auth", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_PASS_LEGACY", "mypass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "memorystore.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "", // omitted: triggers legacy AUTH <password>
-				PasswordEnvVar: "TEST_REDIS_PASS_LEGACY",
-			},
-		})
-		require.NoError(t, err)
-		assert.Empty(t, cfg.Username)
-		assert.Equal(t, "mypass", cfg.Password)
-	})
-
-	t.Run("populated ACL config with empty-resolved password returns error", func(t *testing.T) {
-		// Env var is set but empty: a populated ACL block that resolves to no
-		// password is a misconfiguration (mis-keyed / unsynced secret), not a
-		// request for no-auth, and must not silently downgrade to unauthenticated.
-		t.Setenv("TEST_REDIS_PASS_EMPTY", "")
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "", // no username; only the password path matters here
-				PasswordEnvVar: "TEST_REDIS_PASS_EMPTY",
-			},
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "password is empty for a populated ACL user config")
-	})
-
-	t.Run("cluster mode resolves correctly", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_CLUSTER", "clusteruser")
-		t.Setenv("TEST_REDIS_PASS_CLUSTER", "clusterpass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:        "discovery.example.com:6379",
-			ClusterMode: true,
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_CLUSTER",
-				PasswordEnvVar: "TEST_REDIS_PASS_CLUSTER",
-			},
-			KeyPrefix: "thv:auth:ns:name:",
-		})
-		require.NoError(t, err)
-		assert.Equal(t, "discovery.example.com:6379", cfg.Addr)
-		assert.True(t, cfg.ClusterMode)
-		assert.Nil(t, cfg.SentinelConfig)
-		assert.Equal(t, "clusteruser", cfg.Username)
-		assert.Equal(t, "clusterpass", cfg.Password)
-	})
-}
-
-// TestConvertRedisRunConfig_NoAuthWarns asserts a no-auth resolution (nil
-// ACLUserConfig) emits exactly one startup WARN naming the store, while an
-// authenticated resolution emits none. It swaps the process-global slog default,
-// so it is not parallel.
-//
-//nolint:paralleltest // mutates the package-global slog.Default()
-func TestConvertRedisRunConfig_NoAuthWarns(t *testing.T) {
-	t.Run("no-auth emits one WARN naming the store", func(t *testing.T) {
-		var buf syncBuffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-		t.Cleanup(func() { slog.SetDefault(previous) })
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-		})
-		require.NoError(t, err)
-
-		logged := buf.String()
-		// Count the distinctive message rather than the generic level=WARN
-		// token, so an unrelated WARN captured by the process-global default
-		// cannot skew the assertion.
-		assert.Equal(t, 1, strings.Count(logged, "without authentication"))
-		assert.Contains(t, logged, "redis.example.com:6379")
-	})
-
-	t.Run("no-auth WARN names the Sentinel master in Sentinel mode", func(t *testing.T) {
-		var buf syncBuffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-		t.Cleanup(func() { slog.SetDefault(previous) })
-
-		// Sentinel mode leaves Addr empty, so redisStoreName must fall back to
-		// the master name for the store identifier in the WARN.
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "thv:auth:ns:name:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-		})
-		require.NoError(t, err)
-
-		logged := buf.String()
-		assert.Equal(t, 1, strings.Count(logged, "without authentication"))
-		assert.Contains(t, logged, "sentinel:mymaster")
-	})
-
-	t.Run("authenticated resolution emits no WARN", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_PASS_WARN", "mypass")
-
-		var buf syncBuffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-		t.Cleanup(func() { slog.SetDefault(previous) })
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				PasswordEnvVar: "TEST_REDIS_PASS_WARN",
-			},
-		})
-		require.NoError(t, err)
-		assert.Equal(t, 0, strings.Count(buf.String(), "without authentication"))
-	})
-}
-
 // TestCreateStorage_NoAuthRedisConnects covers the second half of issue #6550's
 // suggested test #1: a config with no ACLUserConfig must not only yield empty
 // credentials but actually connect to an unauthenticated Redis. It builds the
@@ -2199,7 +2384,7 @@ func newMockAuthorizationServer(t *testing.T) (*httptest.Server, *int32) {
 			AuthorizationEndpoint:             server.URL + "/authorize",
 			TokenEndpoint:                     server.URL + "/token",
 			RegistrationEndpoint:              server.URL + "/register",
-			TokenEndpointAuthMethodsSupported: []string{"client_secret_basic"},
+			TokenEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post"},
 			ScopesSupported:                   []string{"openid", "profile"},
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -2265,19 +2450,35 @@ func TestNewEmbeddedAuthServerWithStorage_RequiredInputs(t *testing.T) {
 	})
 }
 
+// writeTestSPIFFEBundleFile writes a valid SPIFFE JWKS trust bundle for
+// example.org, backed by a freshly generated self-signed CA, and returns its
+// path. It gives the file bundle source (the only one with a live loader) real
+// trust material to load in tests that need a fully constructed server.
+func writeTestSPIFFEBundleFile(t *testing.T) string {
+	t.Helper()
+
+	authority := newSPIFFETestAuthority(t, "test authority")
+	path := filepath.Join(t.TempDir(), "bundle.json")
+	writeSPIFFEBundleFile(t, path, authority)
+	return path
+}
+
+// writeTestSPIFFEListener writes a self-signed certificate and key for the
+// auth server TLS listener that spiffe_x509 associations require.
+func writeTestSPIFFEListener(t *testing.T) *authserver.TLSListenerRunConfig {
+	t.Helper()
+
+	certFile, keyFile := writeTestCertificate(t, t.TempDir(), "listener", makeTestCertificate(t, "auth.example.com"))
+	return &authserver.TLSListenerRunConfig{CertFile: certFile, KeyFile: keyFile}
+}
+
 // TestNewEmbeddedAuthServer_SPIFFEAndJWTBearerGrant ensures the two independent
 // inbound token-exchange configurations construct together through RunConfig.
 func TestNewEmbeddedAuthServer_SPIFFEAndJWTBearerGrant(t *testing.T) {
 	t.Parallel()
-	t.Skip("RunConfig.Validate() now hard-rejects any non-empty spiffe_trust_domains " +
-		"(config.go's validateSPIFFENotYetEnforced, per PR #6467 review) until a real " +
-		"SVID-verification consumer lands, so a server can no longer be constructed with " +
-		"a SPIFFE association configured at all -- there is no way to exercise this " +
-		"combination through NewEmbeddedAuthServer without routing around cfg.Validate() " +
-		"in production code. Re-enable this test -- unmodified -- when the future PR that " +
-		"adds real SVID verification removes the hard-reject.")
 
 	cfg := &authserver.RunConfig{
+		TLSListener:      writeTestSPIFFEListener(t),
 		SchemaVersion:    authserver.CurrentSchemaVersion,
 		Issuer:           "https://auth.example.com",
 		ScopesSupported:  []string{"openid", "profile"},
@@ -2297,20 +2498,12 @@ func TestNewEmbeddedAuthServer_SPIFFEAndJWTBearerGrant(t *testing.T) {
 			TrustDomain: "example.org",
 			Methods:     []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
 			BundleSource: authserver.SPIFFEBundleSourceRunConfig{
-				Type:        authserver.SPIFFEBundleSourceTypeWorkloadAPI,
-				WorkloadAPI: &authserver.SPIFFEWorkloadAPIBundleSourceRunConfig{},
+				Type: authserver.SPIFFEBundleSourceTypeFile,
+				File: &authserver.SPIFFEFileBundleSourceRunConfig{Path: writeTestSPIFFEBundleFile(t)},
 			},
 		}},
 		InboundGrants: &authserver.InboundGrantsRunConfig{
-			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{{
-				TrustDomainRef:   "production",
-				PrincipalPattern: "spiffe://example.org/ns/default/agent",
-				ClientID:         "spiffe-client",
-				Methods:          []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
-				Scopes:           []string{"openid"},
-				Audiences:        []string{"https://mcp.example.com"},
-				GrantTypes:       []string{authserver.SPIFFEGrantTypeTokenExchange},
-			}},
+			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{testSPIFFEAssociation("spiffe-client", "spiffe://example.org/ns/default/agent")},
 		},
 		TrustedIssuers: []tokenexchange.TrustedIssuer{{
 			IssuerURL: "https://issuer.example.com",
@@ -2324,24 +2517,101 @@ func TestNewEmbeddedAuthServer_SPIFFEAndJWTBearerGrant(t *testing.T) {
 		}},
 	}
 
-	srv, err := NewEmbeddedAuthServer(context.Background(), cfg)
+	srv, err := NewEmbeddedAuthServer(context.Background(), cfg, WithListenerHost("localhost"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, srv.Close()) })
+}
+
+func TestNewEmbeddedAuthServer_SPIFFEGrantsDriveTokenExchangeDiscovery(t *testing.T) {
+	t.Parallel()
+
+	clientCredentials := authserver.SPIFFEClientAuthRunConfig{
+		TrustDomainRef:   "production",
+		PrincipalPattern: "spiffe://example.org/ns/default/cc",
+		ClientID:         "spiffe-cc",
+		Methods:          []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
+		Scopes:           []string{"openid"},
+		Resources:        []string{"https://mcp.example.com"},
+		GrantTypes:       []string{oauthproto.GrantTypeClientCredentials},
+	}
+	tokenExchange := testSPIFFEAssociation("spiffe-exchange", "spiffe://example.org/ns/default/exchange")
+
+	tests := []struct {
+		name         string
+		associations []authserver.SPIFFEClientAuthRunConfig
+		wantExchange bool
+	}{
+		{name: "client credentials only", associations: []authserver.SPIFFEClientAuthRunConfig{clientCredentials}},
+		{
+			name:         "token exchange only",
+			associations: []authserver.SPIFFEClientAuthRunConfig{tokenExchange},
+			wantExchange: true,
+		},
+		{
+			name:         "mixed",
+			associations: []authserver.SPIFFEClientAuthRunConfig{clientCredentials, tokenExchange},
+			wantExchange: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &authserver.RunConfig{
+				TLSListener:      writeTestSPIFFEListener(t),
+				SchemaVersion:    authserver.CurrentSchemaVersion,
+				Issuer:           "https://auth.example.com",
+				ScopesSupported:  []string{"openid", "profile"},
+				AllowedAudiences: []string{"https://mcp.example.com"},
+				Upstreams: []authserver.UpstreamRunConfig{{
+					Name: "static-upstream",
+					Type: authserver.UpstreamProviderTypeOAuth2,
+					OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+						AuthorizationEndpoint: "https://upstream.example.com/authorize",
+						TokenEndpoint:         "https://upstream.example.com/token",
+						ClientID:              "test-client-id",
+						RedirectURI:           "https://auth.example.com/oauth/callback",
+					},
+				}},
+				SPIFFETrustDomains: []authserver.SPIFFETrustDomainRunConfig{{
+					Name:        "production",
+					TrustDomain: "example.org",
+					Methods:     []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
+					BundleSource: authserver.SPIFFEBundleSourceRunConfig{
+						Type: authserver.SPIFFEBundleSourceTypeFile,
+						File: &authserver.SPIFFEFileBundleSourceRunConfig{Path: writeTestSPIFFEBundleFile(t)},
+					},
+				}},
+				InboundGrants: &authserver.InboundGrantsRunConfig{SPIFFEClientAuth: tt.associations},
+			}
+
+			srv, err := NewEmbeddedAuthServer(context.Background(), cfg, WithListenerHost("localhost"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, srv.Close()) })
+
+			rec := httptest.NewRecorder()
+			srv.Routes()["/.well-known/oauth-authorization-server"].ServeHTTP(
+				rec, httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil))
+			require.Equal(t, http.StatusOK, rec.Code)
+
+			var metadata struct {
+				GrantTypesSupported []string `json:"grant_types_supported"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &metadata))
+			assert.Equal(t, tt.wantExchange, slices.Contains(metadata.GrantTypesSupported, oauthproto.GrantTypeTokenExchange),
+				"grant_types_supported: %v", metadata.GrantTypesSupported)
+		})
+	}
 }
 
 // TestNewEmbeddedAuthServer_SPIFFEAndCIMD exercises the RunConfig conversion
 // and the production storage-decoration order with both features enabled.
 func TestNewEmbeddedAuthServer_SPIFFEAndCIMD(t *testing.T) {
 	t.Parallel()
-	t.Skip("RunConfig.Validate() now hard-rejects any non-empty spiffe_trust_domains " +
-		"(config.go's validateSPIFFENotYetEnforced, per PR #6467 review) until a real " +
-		"SVID-verification consumer lands, so a server can no longer be constructed with " +
-		"a SPIFFE association configured at all -- there is no way to exercise this " +
-		"combination through NewEmbeddedAuthServer without routing around cfg.Validate() " +
-		"in production code. Re-enable this test -- unmodified -- when the future PR that " +
-		"adds real SVID verification removes the hard-reject.")
 
 	cfg := &authserver.RunConfig{
+		TLSListener:      writeTestSPIFFEListener(t),
 		SchemaVersion:    authserver.CurrentSchemaVersion,
 		Issuer:           "https://auth.example.com",
 		ScopesSupported:  []string{"openid", "profile"},
@@ -2366,24 +2636,16 @@ func TestNewEmbeddedAuthServer_SPIFFEAndCIMD(t *testing.T) {
 			TrustDomain: "example.org",
 			Methods:     []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
 			BundleSource: authserver.SPIFFEBundleSourceRunConfig{
-				Type:        authserver.SPIFFEBundleSourceTypeWorkloadAPI,
-				WorkloadAPI: &authserver.SPIFFEWorkloadAPIBundleSourceRunConfig{},
+				Type: authserver.SPIFFEBundleSourceTypeFile,
+				File: &authserver.SPIFFEFileBundleSourceRunConfig{Path: writeTestSPIFFEBundleFile(t)},
 			},
 		}},
 		InboundGrants: &authserver.InboundGrantsRunConfig{
-			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{{
-				TrustDomainRef:   "production",
-				PrincipalPattern: "spiffe://example.org/ns/default/agent",
-				ClientID:         "spiffe-client",
-				Methods:          []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
-				Scopes:           []string{"openid"},
-				Audiences:        []string{"https://mcp.example.com"},
-				GrantTypes:       []string{authserver.SPIFFEGrantTypeTokenExchange},
-			}},
+			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{testSPIFFEAssociation("spiffe-client", "spiffe://example.org/ns/default/agent")},
 		},
 	}
 
-	srv, err := NewEmbeddedAuthServer(context.Background(), cfg)
+	srv, err := NewEmbeddedAuthServer(context.Background(), cfg, WithListenerHost("localhost"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, srv.Close()) })
 }
@@ -2393,21 +2655,15 @@ func TestNewEmbeddedAuthServer_SPIFFEAndCIMD(t *testing.T) {
 // a registration request.
 func TestNewEmbeddedAuthServerWithStorage_SPIFFECollisionPrecedesDCR(t *testing.T) {
 	t.Parallel()
-	t.Skip("RunConfig.Validate() now hard-rejects any non-empty spiffe_trust_domains " +
-		"(config.go's validateSPIFFENotYetEnforced, per PR #6467 review) before " +
-		"construction ever reaches the SPIFFE storage decorator, so the collision-vs-DCR " +
-		"ordering this test proved is no longer observable through NewEmbeddedAuthServerWithStorage " +
-		"-- it now fails even earlier, for a different reason, without the ordering property " +
-		"itself being tested. Re-enable this test -- unmodified -- when the future PR that " +
-		"adds real SVID verification removes the hard-reject.")
 
 	upstreamServer, requestCount := newMockAuthorizationServer(t)
 	stor := storage.NewMemoryStorage()
 	require.NoError(t, stor.RegisterClient(context.Background(), &fosite.DefaultClient{ID: "spiffe-client"}))
 
 	cfg := &authserver.RunConfig{
+		TLSListener:       writeTestSPIFFEListener(t),
 		SchemaVersion:     authserver.CurrentSchemaVersion,
-		Issuer:            upstreamServer.URL,
+		Issuer:            "https://auth.example.com",
 		InsecureAllowHTTP: true,
 		ScopesSupported:   []string{"openid", "profile"},
 		AllowedAudiences:  []string{"https://mcp.example.com"},
@@ -2416,20 +2672,12 @@ func TestNewEmbeddedAuthServerWithStorage_SPIFFECollisionPrecedesDCR(t *testing.
 			TrustDomain: "example.org",
 			Methods:     []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
 			BundleSource: authserver.SPIFFEBundleSourceRunConfig{
-				Type:        authserver.SPIFFEBundleSourceTypeWorkloadAPI,
-				WorkloadAPI: &authserver.SPIFFEWorkloadAPIBundleSourceRunConfig{},
+				Type: authserver.SPIFFEBundleSourceTypeFile,
+				File: &authserver.SPIFFEFileBundleSourceRunConfig{Path: writeTestSPIFFEBundleFile(t)},
 			},
 		}},
 		InboundGrants: &authserver.InboundGrantsRunConfig{
-			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{{
-				TrustDomainRef:   "production",
-				PrincipalPattern: "spiffe://example.org/ns/default/agent",
-				ClientID:         "spiffe-client",
-				Methods:          []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
-				Scopes:           []string{"openid"},
-				Audiences:        []string{"https://mcp.example.com"},
-				GrantTypes:       []string{authserver.SPIFFEGrantTypeTokenExchange},
-			}},
+			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{testSPIFFEAssociation("spiffe-client", "spiffe://example.org/ns/default/agent")},
 		},
 		Upstreams: []authserver.UpstreamRunConfig{{
 			Name: "dcr-upstream",
@@ -2443,7 +2691,7 @@ func TestNewEmbeddedAuthServerWithStorage_SPIFFECollisionPrecedesDCR(t *testing.
 		}},
 	}
 
-	_, err := NewEmbeddedAuthServerWithStorage(context.Background(), cfg, stor)
+	_, err := NewEmbeddedAuthServerWithStorage(context.Background(), cfg, stor, WithListenerHost("localhost"))
 	require.ErrorIs(t, err, storage.ErrAlreadyExists)
 	assert.Zero(t, atomic.LoadInt32(requestCount), "static collision must precede DCR network I/O")
 }
@@ -2473,25 +2721,20 @@ func TestEmbeddedAuthServer_SPIFFESerializedRestartPolicy(t *testing.T) {
 		if !includeAssociation {
 			return cfg
 		}
+		cfg.TLSListener = &authserver.TLSListenerRunConfig{CertFile: "/tls/tls.crt", KeyFile: "/tls/tls.key"}
 		cfg.SPIFFETrustDomains = []authserver.SPIFFETrustDomainRunConfig{{
 			Name:        "production",
 			TrustDomain: "example.org",
 			Methods:     []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
 			BundleSource: authserver.SPIFFEBundleSourceRunConfig{
-				Type:        authserver.SPIFFEBundleSourceTypeWorkloadAPI,
-				WorkloadAPI: &authserver.SPIFFEWorkloadAPIBundleSourceRunConfig{},
+				Type: authserver.SPIFFEBundleSourceTypeFile,
+				File: &authserver.SPIFFEFileBundleSourceRunConfig{Path: writeTestSPIFFEBundleFile(t)},
 			},
 		}}
+		spiffeClient := testSPIFFEAssociation("spiffe-client", "spiffe://example.org/ns/default/agent")
+		spiffeClient.Scopes = []string{scope}
 		cfg.InboundGrants = &authserver.InboundGrantsRunConfig{
-			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{{
-				TrustDomainRef:   "production",
-				PrincipalPattern: "spiffe://example.org/ns/default/agent",
-				ClientID:         "spiffe-client",
-				Methods:          []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
-				Scopes:           []string{scope},
-				Audiences:        []string{"https://mcp.example.com"},
-				GrantTypes:       []string{authserver.SPIFFEGrantTypeTokenExchange},
-			}},
+			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{spiffeClient},
 		}
 		return cfg
 	}
@@ -2535,24 +2778,17 @@ func TestEmbeddedAuthServer_SPIFFESerializedRestartPolicy(t *testing.T) {
 		t.Run(format, func(t *testing.T) {
 			t.Parallel()
 
-			// A non-empty spiffe_trust_domains is hard-rejected by
-			// RunConfig.Validate() until a real SVID-verification consumer
-			// lands (see config.go's validateSPIFFENotYetEnforced), so the
-			// "initial"/"changed" cases below prove serialization fidelity
+			// The "initial"/"changed" cases below prove serialization fidelity
 			// and authority reconstruction directly against
-			// NewSPIFFETrustConfig -- unaffected by that policy-layer
-			// rejection -- and separately confirm the rejection itself
-			// survives a JSON/YAML round trip, rather than constructing a
-			// full server.
+			// NewSPIFFETrustConfig, and separately confirm RunConfig.Validate()
+			// still accepts the decoded configuration.
 			initial := decode(t, newConfig("openid", true), yamlFormat)
 			assertAuthority(t, initial, "openid")
-			require.ErrorContains(t, initial.Validate(), "not yet enforced",
-				"a decoded non-empty SPIFFE configuration must still be hard-rejected")
+			require.NoError(t, initial.Validate())
 
 			changed := decode(t, newConfig("profile", true), yamlFormat)
 			assertAuthority(t, changed, "profile")
-			require.ErrorContains(t, changed.Validate(), "not yet enforced",
-				"a decoded non-empty SPIFFE configuration must still be hard-rejected")
+			require.NoError(t, changed.Validate())
 
 			removed := decode(t, newConfig("", false), yamlFormat)
 			trust, err := authserver.NewSPIFFETrustConfig(
@@ -2562,12 +2798,13 @@ func TestEmbeddedAuthServer_SPIFFESerializedRestartPolicy(t *testing.T) {
 			assert.Empty(t, trust.Associations())
 			registry, err := authserver.NewSPIFFEAssociationRegistry(trust)
 			require.NoError(t, err)
-			require.NotNil(t, registry)
-			// Every restart uses fresh memory; an empty (SPIFFE-removed)
-			// configuration is the only shape in this test that can still
-			// build a full server, since it does not trip the hard-reject.
+			assert.Nil(t, registry)
+			// Every restart uses fresh memory. The initial and changed shapes
+			// name listener certificate files that do not exist, so only the
+			// SPIFFE-removed configuration can build a full server here.
 			for range 2 {
 				stor := storage.NewMemoryStorage()
+				t.Cleanup(func() { require.NoError(t, stor.Close()) })
 				server, err := NewEmbeddedAuthServerWithStorage(context.Background(), &removed, stor)
 				require.NoError(t, err)
 				require.NoError(t, server.Close())
@@ -2616,132 +2853,106 @@ func (s *sessionRecordingStorage) CreateRefreshTokenSession(
 	return s.MemoryStorage.CreateRefreshTokenSession(ctx, signature, accessSignature, request)
 }
 
-func TestEmbeddedAuthServer_SPIFFEAssociationDoesNotAuthenticateClient(t *testing.T) {
+// TestEmbeddedAuthServer_SPIFFEClientIDAloneDoesNotAuthenticate pins that
+// naming a SPIFFE association client, with a spoofed identity header and
+// without any TLS client certificate, never authenticates it or creates a
+// session. The listener-level tests cover the credentialed paths.
+func TestEmbeddedAuthServer_SPIFFEClientIDAloneDoesNotAuthenticate(t *testing.T) {
 	t.Parallel()
 
-	trustDomains := []authserver.SPIFFETrustDomainRunConfig{{
-		Name:        "production",
-		TrustDomain: "example.org",
-		Methods: []authserver.SPIFFEAuthenticationMethod{
-			authserver.SPIFFEAuthenticationMethodX509,
-			authserver.SPIFFEAuthenticationMethodJWT,
+	tests := []struct {
+		name    string
+		methods []authserver.SPIFFEAuthenticationMethod
+	}{
+		{
+			name:    "X.509 association fails closed without a certificate",
+			methods: []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
 		},
-		BundleSource: authserver.SPIFFEBundleSourceRunConfig{
-			Type:        authserver.SPIFFEBundleSourceTypeWorkloadAPI,
-			WorkloadAPI: &authserver.SPIFFEWorkloadAPIBundleSourceRunConfig{},
+		{
+			name:    "JWT-only association is not authenticated by the default strategy",
+			methods: []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodJWT},
 		},
-	}}
-	inboundGrants := &authserver.InboundGrantsRunConfig{SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{{
-		TrustDomainRef:   "production",
-		PrincipalPattern: "spiffe://example.org/ns/default/agent",
-		ClientID:         "spiffe-client",
-		Methods: []authserver.SPIFFEAuthenticationMethod{
-			authserver.SPIFFEAuthenticationMethodX509,
-			authserver.SPIFFEAuthenticationMethodJWT,
-		},
-		GrantTypes: []string{authserver.SPIFFEGrantTypeTokenExchange},
-		Scopes:     []string{"openid"},
-		Resources:  []string{"https://mcp.example.com"},
-		Audiences:  []string{"https://mcp.example.com"},
-	}}}
-
-	cfg := authserver.RunConfig{
-		SchemaVersion:    authserver.CurrentSchemaVersion,
-		Issuer:           "https://auth.example.com",
-		ScopesSupported:  []string{"openid"},
-		AllowedAudiences: []string{"https://mcp.example.com"},
-		Upstreams: []authserver.UpstreamRunConfig{{
-			Name: "static-upstream",
-			Type: authserver.UpstreamProviderTypeOAuth2,
-			OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
-				AuthorizationEndpoint: "https://upstream.example.com/authorize",
-				TokenEndpoint:         "https://upstream.example.com/token",
-				ClientID:              "upstream-client",
-				RedirectURI:           "https://auth.example.com/oauth/callback",
-			},
-		}},
 	}
-
-	ctx := context.Background()
-	trust, err := authserver.NewSPIFFETrustConfig(
-		trustDomains, inboundGrants, cfg.ScopesSupported, cfg.AllowedAudiences,
-	)
-	require.NoError(t, err)
-	registry, err := authserver.NewSPIFFEAssociationRegistry(trust)
-	require.NoError(t, err)
-	require.NotNil(t, registry)
-	require.Len(t, trust.Associations(), 1, "the association above must parse")
-
-	// registry.staticClients() is unexported (package authserver); this test
-	// lives in package runner, so the static client is built directly here
-	// with the same values the association above declares, rather than
-	// asserting it out of the registry. This is what routes around
-	// cfg.Validate()'s hard-reject of non-empty spiffe_trust_domains (see
-	// TestEmbeddedAuthServer_SPIFFEAssociationDoesNotAuthenticateClient's own
-	// history): NewEmbeddedAuthServerWithStorage below is never given a cfg
-	// with SPIFFETrustDomains/InboundGrants set, only a storage chain
-	// pre-decorated with the static client it would have produced.
-	spiffeClient, err := registration.NewSPIFFEClient(
-		"spiffe-client", []string{"openid"}, []string{"https://mcp.example.com"}, []string{"https://mcp.example.com"},
-	)
-	require.NoError(t, err)
-	stor := &sessionRecordingStorage{MemoryStorage: storage.NewMemoryStorage()}
-	decoratedStorage, err := storage.NewSPIFFEStorageDecorator(
-		ctx, stor, map[string]fosite.Client{"spiffe-client": spiffeClient},
-	)
-	require.NoError(t, err)
-	staticClient, err := decoratedStorage.GetClient(ctx, "spiffe-client")
-	require.NoError(t, err)
-	assert.Equal(t, "spiffe-client", staticClient.GetID())
-
-	serverStorage := &dcrStorageDecorator{
-		Storage:            decoratedStorage,
-		DCRCredentialStore: stor,
-	}
-	embedded, err := NewEmbeddedAuthServerWithStorage(ctx, &cfg, serverStorage)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, embedded.Close()) })
-
-	httpServer := httptest.NewServer(embedded.Handler())
-	t.Cleanup(httpServer.Close)
-
-	for _, spoofedHeader := range []bool{false, true} {
-		spoofedHeader := spoofedHeader
-		t.Run(fmt.Sprintf("spoofed SPIFFE header: %t", spoofedHeader), func(t *testing.T) {
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			form := url.Values{
-				"grant_type":         {authserver.SPIFFEGrantTypeTokenExchange},
-				"subject_token":      {"unvalidated-subject-token"},
-				"subject_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
-				"client_id":          {"spiffe-client"},
-				"scope":              {"openid"},
-				"resource":           {"https://mcp.example.com"},
+			spiffeClient := testSPIFFEAssociation("spiffe-client", "spiffe://example.org/ns/default/agent")
+			spiffeClient.Methods = tt.methods
+			cfg := authserver.RunConfig{
+				SchemaVersion:    authserver.CurrentSchemaVersion,
+				Issuer:           "https://auth.example.com",
+				ScopesSupported:  []string{"openid"},
+				AllowedAudiences: []string{"https://mcp.example.com"},
+				Upstreams: []authserver.UpstreamRunConfig{{
+					Name: "static-upstream",
+					Type: authserver.UpstreamProviderTypeOAuth2,
+					OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+						AuthorizationEndpoint: "https://upstream.example.com/authorize",
+						TokenEndpoint:         "https://upstream.example.com/token",
+						ClientID:              "upstream-client",
+						RedirectURI:           "https://auth.example.com/oauth/callback",
+					},
+				}},
+				SPIFFETrustDomains: []authserver.SPIFFETrustDomainRunConfig{{
+					Name:        "production",
+					TrustDomain: "example.org",
+					Methods:     tt.methods,
+					BundleSource: authserver.SPIFFEBundleSourceRunConfig{
+						Type: authserver.SPIFFEBundleSourceTypeFile,
+						File: &authserver.SPIFFEFileBundleSourceRunConfig{Path: writeTestSPIFFEBundleFile(t)},
+					},
+				}},
+				InboundGrants: &authserver.InboundGrantsRunConfig{SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{spiffeClient}},
 			}
-			req, err := http.NewRequest(http.MethodPost, httpServer.URL+"/oauth/token", strings.NewReader(form.Encode()))
+			if tt.methods[0] == authserver.SPIFFEAuthenticationMethodX509 {
+				cfg.TLSListener = writeTestSPIFFEListener(t)
+			}
+
+			stor := &sessionRecordingStorage{MemoryStorage: storage.NewMemoryStorage()}
+			embedded, err := NewEmbeddedAuthServerWithStorage(
+				context.Background(), &cfg, &dcrStorageDecorator{Storage: stor, DCRCredentialStore: stor},
+				WithListenerHost("localhost"))
 			require.NoError(t, err)
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			if spoofedHeader {
+			t.Cleanup(func() { require.NoError(t, embedded.Close()) })
+
+			httpServer := httptest.NewServer(embedded.Handler())
+			t.Cleanup(httpServer.Close)
+
+			t.Run("spoofed SPIFFE header", func(t *testing.T) {
+				t.Parallel()
+
+				form := url.Values{
+					"grant_type":         {oauthproto.GrantTypeTokenExchange},
+					"subject_token":      {"unvalidated-subject-token"},
+					"subject_token_type": {"urn:ietf:params:oauth:token-type:access_token"},
+					"client_id":          {"spiffe-client"},
+					"scope":              {"openid"},
+					"resource":           {"https://mcp.example.com"},
+				}
+				req, err := http.NewRequest(http.MethodPost, httpServer.URL+"/oauth/token", strings.NewReader(form.Encode()))
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 				req.Header.Set("X-SPIFFE-ID", "spiffe://example.org/ns/default/agent")
-			}
 
-			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-			require.NoError(t, err)
-			t.Cleanup(func() {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
+				resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				})
+
+				var body map[string]any
+				require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+				assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+				assert.Equal(t, "invalid_client", body["error"])
+				assert.NotContains(t, body, "access_token")
+				assert.NotContains(t, body, "refresh_token")
+				assert.NotContains(t, body, "id_token")
+				assert.Zero(t, stor.authorizeCodeSessions.Load())
+				assert.Zero(t, stor.accessTokenSessions.Load())
+				assert.Zero(t, stor.refreshTokenSessions.Load())
 			})
-
-			var body map[string]any
-			require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
-			assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-			assert.Equal(t, "invalid_client", body["error"])
-			assert.NotContains(t, body, "access_token")
-			assert.NotContains(t, body, "refresh_token")
-			assert.NotContains(t, body, "id_token")
-			assert.Zero(t, stor.authorizeCodeSessions.Load())
-			assert.Zero(t, stor.accessTokenSessions.Load())
-			assert.Zero(t, stor.refreshTokenSessions.Load())
 		})
 	}
 }
@@ -2783,7 +2994,7 @@ func TestBuildUpstreamConfigs_DCR(t *testing.T) {
 		}
 
 		store := newMemoryDCRStore(t)
-		got, err := buildUpstreamConfigs(context.Background(), cfg.Upstreams, cfg.Issuer, store, false)
+		got, _, err := buildUpstreamConfigs(context.Background(), cfg.Upstreams, cfg.Issuer, store, false)
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 
@@ -2792,17 +3003,17 @@ func TestBuildUpstreamConfigs_DCR(t *testing.T) {
 		assert.Equal(t, "dcr-client-id", got[0].OAuth2Config.ClientID)
 		assert.Equal(t, "dcr-client-secret", got[0].OAuth2Config.ClientSecret)
 
-		// Store now contains the resolution under the canonical storage.DCRKey.
+		// Store now contains the resolution under the canonical dcrkey.Key.
 		redirectURI := server.URL + "/oauth/callback"
-		key := storage.DCRKey{
+		key := dcrkey.Key{
 			Issuer:      server.URL,
 			UpstreamID:  server.URL,
 			RedirectURI: redirectURI,
-			ScopesHash:  storage.ScopesHash([]string{"openid", "profile"}),
+			ScopesHash:  dcrkey.ScopesHash([]string{"openid", "profile"}),
 		}
 		cached, ok, err := store.Get(context.Background(), key)
 		require.NoError(t, err)
-		require.True(t, ok, "store should contain the DCR resolution keyed by storage.DCRKey")
+		require.True(t, ok, "store should contain the DCR resolution keyed by dcrkey.Key")
 		assert.Equal(t, "dcr-client-id", cached.ClientID)
 
 		// First call must have hit the mock AS at least once (metadata +
@@ -2850,7 +3061,7 @@ func TestBuildUpstreamConfigs_DCR(t *testing.T) {
 		store := newMemoryDCRStore(t)
 
 		// First call: populates the store.
-		_, err := buildUpstreamConfigs(context.Background(), cfg.Upstreams, cfg.Issuer, store, false)
+		_, _, err := buildUpstreamConfigs(context.Background(), cfg.Upstreams, cfg.Issuer, store, false)
 		require.NoError(t, err)
 		firstCallRequests := atomic.LoadInt32(requestCount)
 		require.Greater(t, firstCallRequests, int32(0),
@@ -2859,7 +3070,7 @@ func TestBuildUpstreamConfigs_DCR(t *testing.T) {
 		// Second call: must reuse the cache. Its only HTTP request is the
 		// token-endpoint verification of the cached client, which the mock
 		// AS answers with a non-OAuth 404, so the cached client is kept.
-		got, err := buildUpstreamConfigs(context.Background(), cfg.Upstreams, cfg.Issuer, store, false)
+		got, _, err := buildUpstreamConfigs(context.Background(), cfg.Upstreams, cfg.Issuer, store, false)
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		assert.Equal(t, "dcr-client-id", got[0].OAuth2Config.ClientID)
@@ -2876,13 +3087,155 @@ func TestBuildUpstreamConfigs_DCR(t *testing.T) {
 	})
 }
 
+// TestBuildUpstreamConfigs_DCRConfiguredAuthMethod drives a DCR upstream
+// with a configured token endpoint auth method through registration and a
+// cache hit, and checks the built OAuth2Config presents the registered
+// secret with that method. The resolved run config has no DCRConfig and no
+// secret source, so validating it with the method still set would reject
+// it as a confidential client without a secret.
+func TestBuildUpstreamConfigs_DCRConfiguredAuthMethod(t *testing.T) {
+	t.Parallel()
+
+	for _, method := range []string{
+		oauthproto.TokenEndpointAuthMethodClientSecretPost,
+		oauthproto.TokenEndpointAuthMethodClientSecretBasic,
+	} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+
+			server, _ := newMockAuthorizationServer(t)
+			upstreams := []authserver.UpstreamRunConfig{{
+				Name: "dcr-upstream",
+				Type: authserver.UpstreamProviderTypeOAuth2,
+				OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+					AuthorizationEndpoint:   server.URL + "/authorize",
+					TokenEndpoint:           server.URL + "/token",
+					TokenEndpointAuthMethod: method,
+					Scopes:                  []string{"openid", "profile"},
+					DCRConfig: &authserver.DCRUpstreamConfig{
+						DiscoveryURL: server.URL + "/.well-known/oauth-authorization-server",
+					},
+				},
+			}}
+			store := newMemoryDCRStore(t)
+
+			for _, pass := range []string{"registration", "cache hit"} {
+				got, _, err := buildUpstreamConfigs(context.Background(), upstreams, server.URL, store, false)
+				require.NoError(t, err, pass)
+				require.Len(t, got, 1, pass)
+				require.NotNil(t, got[0].OAuth2Config, pass)
+				assert.Equal(t, "dcr-client-id", got[0].OAuth2Config.ClientID, pass)
+				assert.Equal(t, "dcr-client-secret", got[0].OAuth2Config.ClientSecret, pass)
+				assert.Equal(t, method, got[0].OAuth2Config.TokenEndpointAuthMethod, pass)
+			}
+			assert.Equal(t, method, upstreams[0].OAuth2Config.TokenEndpointAuthMethod,
+				"the caller's run config must keep its configured method")
+		})
+	}
+}
+
+// TestBuildUpstreamConfigs_DCRDiscoveredTokenEndpointDialPolicy builds an
+// OAuth2 upstream whose token endpoint is left to discovery and redeems a
+// token through the resulting provider. A token endpoint the upstream's
+// metadata names on an authority the operator did not configure is dialed
+// under the server-supplied policy, so a loopback one is refused unless
+// allow_private_ips is set. One on the discovery URL's authority, or one the
+// operator configured, keeps the operator-configured policy.
+func TestBuildUpstreamConfigs_DCRDiscoveredTokenEndpointDialPolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		// otherAuthority makes the metadata name a token endpoint on a
+		// second loopback listener rather than on the discovery server.
+		otherAuthority  bool
+		configured      bool
+		allowPrivateIPs bool
+		wantReached     bool
+	}{
+		"discovered on the discovery authority": {wantReached: true},
+		"discovered on another authority":       {otherAuthority: true},
+		"discovered on another authority with allow_private_ips": {
+			otherAuthority: true, allowPrivateIPs: true, wantReached: true,
+		},
+		"configured on another authority": {otherAuthority: true, configured: true, wantReached: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var reached atomic.Bool
+			tokenHandler := func(w http.ResponseWriter, _ *http.Request) {
+				reached.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"a","token_type":"Bearer"}`))
+			}
+			other := httptest.NewServer(http.HandlerFunc(tokenHandler))
+			t.Cleanup(other.Close)
+
+			var as *httptest.Server
+			mux := http.NewServeMux()
+			mux.HandleFunc("/token", tokenHandler)
+			mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+				tokenEndpoint := as.URL + "/token"
+				if tc.otherAuthority {
+					tokenEndpoint = other.URL + "/token"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(oauthproto.AuthorizationServerMetadata{
+					Issuer:                            as.URL,
+					AuthorizationEndpoint:             as.URL + "/authorize",
+					TokenEndpoint:                     tokenEndpoint,
+					RegistrationEndpoint:              as.URL + "/register",
+					TokenEndpointAuthMethodsSupported: []string{"client_secret_post"},
+				})
+			})
+			mux.HandleFunc("/register", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(oauthproto.DynamicClientRegistrationResponse{
+					ClientID: "dcr-client-id", ClientSecret: "dcr-client-secret",
+					TokenEndpointAuthMethod: "client_secret_post",
+				})
+			})
+			as = httptest.NewServer(mux)
+			t.Cleanup(as.Close)
+
+			rc := &authserver.OAuth2UpstreamRunConfig{
+				AllowPrivateIPs: tc.allowPrivateIPs,
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					DiscoveryURL: as.URL + "/.well-known/oauth-authorization-server",
+				},
+			}
+			if tc.configured {
+				rc.TokenEndpoint = other.URL + "/token"
+			}
+			got, _, err := buildUpstreamConfigs(context.Background(), []authserver.UpstreamRunConfig{{
+				Name: "dcr-upstream", Type: authserver.UpstreamProviderTypeOAuth2, OAuth2Config: rc,
+			}}, as.URL, newMemoryDCRStore(t), false)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+
+			provider, err := upstream.NewOAuth2Provider(got[0].OAuth2Config)
+			require.NoError(t, err)
+			t.Cleanup(provider.CloseIdleConnections)
+
+			_, err = provider.RefreshTokens(context.Background(), "refresh-token", "")
+			assert.Equal(t, tc.wantReached, reached.Load())
+			if !tc.wantReached {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "private IP address")
+			}
+		})
+	}
+}
+
 // TestNewEmbeddedAuthServer_DCRBoot drives the full NewEmbeddedAuthServer
 // boot path against a mock upstream AS: signing keys are generated
 // ephemerally, storage defaults to memory, and the DCR resolver runs
 // inside the constructor. It verifies that (a) the constructor wires
 // the shared storage.DCRCredentialStore into the DCR resolver (via the
 // dcr.CredentialStore adapter passed to buildUpstreamConfigs), (b) that
-// store is populated with the canonical storage.DCRKey after boot, and
+// store is populated with the canonical dcrkey.Key after boot, and
 // (c) the caller's original RunConfig.Upstreams[i] slice element is
 // unchanged.
 //
@@ -2936,16 +3289,16 @@ func TestNewEmbeddedAuthServer_DCRBoot(t *testing.T) {
 		"DCR boot should have issued network I/O to the mock AS")
 
 	// The store on the EmbeddedAuthServer contains the canonical
-	// storage.DCRKey for this upstream — the accessor delegates to the
+	// dcrkey.Key for this upstream — the accessor delegates to the
 	// same storage.DCRCredentialStore createStorage produced, so a
 	// successful boot persisted the resolution there directly (no
 	// separate in-memory store was created).
 	redirectURI := server.URL + "/oauth/callback"
-	key := storage.DCRKey{
+	key := dcrkey.Key{
 		Issuer:      server.URL,
 		UpstreamID:  server.URL,
 		RedirectURI: redirectURI,
-		ScopesHash:  storage.ScopesHash([]string{"openid", "profile"}),
+		ScopesHash:  dcrkey.ScopesHash([]string{"openid", "profile"}),
 	}
 	cached, err := dcrStore.GetDCRCredentials(context.Background(), key)
 	require.NoError(t, err, "DCR store on EmbeddedAuthServer must hold the DCR resolution")
@@ -2962,22 +3315,75 @@ func TestNewEmbeddedAuthServer_DCRBoot(t *testing.T) {
 		"NewEmbeddedAuthServer must not replace the caller's OAuth2Config pointer")
 }
 
-// closeTrackingStorage wraps an authserver storage and counts Close calls.
-// It implements storage.Storage by embedding the wrapped value, then
-// overriding Close to record the call before delegating to the inner
-// Storage. Used by TestNewEmbeddedAuthServer_ClosesStorageOnError to
-// verify the deferred-cleanup contract on NewEmbeddedAuthServer's error
-// paths without depending on goroutine-count heuristics (which are
-// confounded by HTTP transport keep-alive goroutines this package does
-// not own).
+type closeObservingServer struct {
+	authserver.Server
+	closeFunc func() error
+}
+
+func (s *closeObservingServer) Close() error { return s.closeFunc() }
+
+func TestEmbeddedAuthServer_OwnedStorageShutdown(t *testing.T) {
+	t.Parallel()
+	for _, cleanupFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cleanupFails=%t", cleanupFails), func(t *testing.T) {
+			t.Parallel()
+			base := storage.NewMemoryStorage()
+			tracker := &closeTrackingDCRStorage{
+				closeTrackingStorage: &closeTrackingStorage{Storage: base},
+				DCRCredentialStore:   base,
+			}
+			e, err := newOwnedEmbeddedAuthServer(t.Context(), minimalRunnerConsentConfig("https://owned-auth.example.com"), tracker,
+				embeddedAuthServerOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = e.Close() })
+			runtime := e.server
+			var runtimeCloses atomic.Int32
+			var wantErr, storageErr error
+			if cleanupFails {
+				wantErr = errors.New("runtime cleanup failure")
+				storageErr = errors.New("storage cleanup failure")
+				tracker.closeErr = storageErr
+			}
+			e.server = &closeObservingServer{Server: runtime, closeFunc: func() error {
+				runtimeCloses.Add(1)
+				assert.Zero(t, tracker.closeCount.Load(), "storage must outlive runtime shutdown")
+				return errors.Join(runtime.Close(), wantErr)
+			}}
+			results := make(chan error, 16)
+			for range cap(results) {
+				go func() { results <- e.Close() }()
+			}
+			for range cap(results) {
+				select {
+				case err := <-results:
+					if wantErr != nil {
+						require.ErrorIs(t, err, wantErr)
+						require.ErrorIs(t, err, storageErr)
+					} else {
+						require.NoError(t, err)
+					}
+					assert.Equal(t, e.closeErr, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("concurrent Close timed out")
+				}
+			}
+			assert.Equal(t, e.closeErr, e.Close())
+			assert.Equal(t, int32(1), runtimeCloses.Load())
+			assert.Equal(t, int32(1), tracker.closeCount.Load())
+		})
+	}
+}
+
+// closeTrackingStorage counts backend Close calls without changing storage behavior.
 type closeTrackingStorage struct {
 	storage.Storage
 	closeCount atomic.Int32
+	closeErr   error
 }
 
 func (s *closeTrackingStorage) Close() error {
 	s.closeCount.Add(1)
-	return s.Storage.Close()
+	return errors.Join(s.Storage.Close(), s.closeErr)
 }
 
 type closeTrackingDCRStorage struct {
@@ -2985,78 +3391,78 @@ type closeTrackingDCRStorage struct {
 	storage.DCRCredentialStore
 }
 
-// TestNewEmbeddedAuthServer_ClosesStorageOnError pins the post-#5185
-// invariant that NewEmbeddedAuthServer never leaks the storage backend on
-// the constructor's error paths.
-//
-// Before the wiring change, createStorage ran late in the constructor so
-// most error paths (DCR resolver, upstream config build) returned without
-// having opened the backend. After the change, createStorage runs first —
-// so a DCR failure (the most likely failure mode in production: upstream
-// AS unreachable, /register 4xx) returns from the constructor with the
-// storage still holding OS-level resources (Redis client connection pool,
-// MemoryStorage cleanup goroutine). Without the deferred cleanup, a
-// crash-looping pod would leak one connection pool / goroutine per
-// restart.
-//
-// The test calls NewEmbeddedAuthServerWithStorage (the test seam that
-// production NewEmbeddedAuthServer dispatches into) so the storage
-// instance is observable: a closeTrackingStorage wrapper records every
-// Close call. The assertion is then a direct count rather than a
-// goroutine-count heuristic. This avoids the package-level swap-pattern
-// that would otherwise force the test to run non-parallel.
-func TestNewEmbeddedAuthServer_ClosesStorageOnError(t *testing.T) {
+// TestNewEmbeddedAuthServer_StorageOnDCRFailure reaches discovery, rather than
+// failing early because the tracking wrapper lacks DCRCredentialStore.
+func TestNewEmbeddedAuthServer_StorageOnDCRFailure(t *testing.T) {
 	t.Parallel()
 
-	tracker := &closeTrackingStorage{Storage: storage.NewMemoryStorage()}
+	for _, owned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("owned=%t", owned), func(t *testing.T) {
+			t.Parallel()
+			// Each subtest needs its own upstream. The DCR resolver merges concurrent
+			// resolutions with the same issuer, upstream, redirect URI and scopes, so
+			// with a shared server one subtest can join the other's in-flight request
+			// and never send its own.
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			t.Cleanup(server.Close)
 
-	// Always-500 discovery endpoint forces the DCR resolver to fail
-	// during buildUpstreamConfigs — i.e. inside the leak window between
-	// createStorage success and EmbeddedAuthServer construction.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	t.Cleanup(server.Close)
-
-	cfg := &authserver.RunConfig{
-		SchemaVersion: authserver.CurrentSchemaVersion,
-		Issuer:        server.URL,
-		Upstreams: []authserver.UpstreamRunConfig{
-			{
-				Name: "dcr-upstream",
-				Type: authserver.UpstreamProviderTypeOAuth2,
-				OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
-					ClientID:              "",
-					AuthorizationEndpoint: server.URL + "/authorize",
-					TokenEndpoint:         server.URL + "/token",
-					Scopes:                []string{"openid", "profile"},
-					DCRConfig: &authserver.DCRUpstreamConfig{
-						DiscoveryURL: server.URL + "/.well-known/oauth-authorization-server",
+			cfg := &authserver.RunConfig{
+				SchemaVersion: authserver.CurrentSchemaVersion,
+				Issuer:        server.URL,
+				Upstreams: []authserver.UpstreamRunConfig{
+					{
+						Name: "dcr-upstream",
+						Type: authserver.UpstreamProviderTypeOAuth2,
+						OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+							ClientID:              "",
+							AuthorizationEndpoint: server.URL + "/authorize",
+							TokenEndpoint:         server.URL + "/token",
+							Scopes:                []string{"openid", "profile"},
+							DCRConfig: &authserver.DCRUpstreamConfig{
+								DiscoveryURL: server.URL + "/.well-known/oauth-authorization-server",
+							},
+						},
 					},
 				},
-			},
-		},
-		AllowedAudiences: []string{"https://mcp.example.com"},
+				AllowedAudiences: []string{"https://mcp.example.com"},
+			}
+			base := storage.NewMemoryStorage()
+			tracker := &closeTrackingDCRStorage{
+				closeTrackingStorage: &closeTrackingStorage{Storage: base},
+				DCRCredentialStore:   base,
+			}
+			before := requests.Load()
+			var embed *EmbeddedAuthServer
+			var err error
+			if owned {
+				embed, err = newOwnedEmbeddedAuthServer(t.Context(), cfg, tracker, embeddedAuthServerOptions{})
+			} else {
+				t.Cleanup(func() { require.NoError(t, base.Close()) })
+				embed, err = NewEmbeddedAuthServerWithStorage(t.Context(), cfg, tracker)
+			}
+			require.ErrorContains(t, err, "discover authorization server metadata")
+			assert.Greater(t, requests.Load(), before, "must reach the discovery endpoint")
+			assert.Nil(t, embed)
+			if owned {
+				assert.Equal(t, int32(1), tracker.closeCount.Load())
+			} else {
+				assert.Zero(t, tracker.closeCount.Load())
+				require.NoError(t, base.RegisterClient(t.Context(), &fosite.DefaultClient{ID: "still-usable"}))
+			}
+		})
 	}
-
-	embed, err := NewEmbeddedAuthServerWithStorage(context.Background(), cfg, tracker)
-	require.Error(t, err,
-		"discovery returns 500, so DCR resolution must fail and the constructor must return an error")
-	assert.Nil(t, embed,
-		"failed constructor must return nil EmbeddedAuthServer")
-	assert.Equal(t, int32(1), tracker.closeCount.Load(),
-		"failed NewEmbeddedAuthServer must Close the storage exactly once via the deferred-cleanup gate; "+
-			"a count of 0 indicates the deferred Close did not run, leaking the backend on the error path")
 }
 
 // TestNewEmbeddedAuthServer_TLSListenerClosesStorageOnError verifies that a
 // TLS listener key-pair load failure also goes through the same
 // deferred-cleanup gate as every other constructor error path.
 //
-// Configured SPIFFE associations are rejected by the startup validation gate,
-// so they cannot exercise validateTLSListenerIssuer's https-issuer check
-// through this constructor yet. A missing TLS certificate file still proves
-// the storage is closed exactly once on the certificate-load error path.
+// A missing TLS certificate file proves the storage is closed exactly once on
+// the certificate-load error path.
 func TestNewEmbeddedAuthServer_TLSListenerClosesStorageOnError(t *testing.T) {
 	t.Parallel()
 
@@ -3088,7 +3494,7 @@ func TestNewEmbeddedAuthServer_TLSListenerClosesStorageOnError(t *testing.T) {
 		},
 	}
 
-	embed, err := NewEmbeddedAuthServerWithStorage(context.Background(), cfg, tracker, WithListenerHost("localhost"))
+	embed, err := newOwnedEmbeddedAuthServer(context.Background(), cfg, tracker, embeddedAuthServerOptions{listenerHost: "localhost"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "load auth server TLS listener certificate")
 	assert.Nil(t, embed)
@@ -3166,6 +3572,7 @@ func TestNewEmbeddedAuthServer_TLSListenerRequiresHost(t *testing.T) {
 				embed, err = NewEmbeddedAuthServer(context.Background(), cfg, opts...)
 			} else {
 				baseStorage := storage.NewMemoryStorage()
+				t.Cleanup(func() { require.NoError(t, baseStorage.Close()) })
 				tracker = &closeTrackingDCRStorage{
 					closeTrackingStorage: &closeTrackingStorage{Storage: baseStorage},
 					DCRCredentialStore:   baseStorage,
@@ -3181,7 +3588,7 @@ func TestNewEmbeddedAuthServer_TLSListenerRequiresHost(t *testing.T) {
 				}
 				assert.Nil(t, embed)
 				if tracker != nil {
-					assert.Equal(t, int32(1), tracker.closeCount.Load())
+					assert.Zero(t, tracker.closeCount.Load())
 				}
 				return
 			}
@@ -3189,38 +3596,15 @@ func TestNewEmbeddedAuthServer_TLSListenerRequiresHost(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, embed)
 			require.NoError(t, embed.Close())
-			assert.Equal(t, int32(1), tracker.closeCount.Load())
+			assert.Zero(t, tracker.closeCount.Load())
 		})
 	}
 }
 
-// TestEmbeddedAuthServer_DCRStorePersistsAcrossClose verifies that the DCR
-// store reachable through EmbeddedAuthServer.DCRStore() holds the resolved
-// RFC 7591 client registration after the constructor's full DCR resolver
-// runs against a mock AS. The Get is issued BEFORE Close so the assertion
-// does not depend on the (undocumented) MemoryStorage post-Close
-// readability that an earlier version of this test silently relied on.
-//
-// What this test does cover:
-//
-//   - NewEmbeddedAuthServer runs the full DCR resolver against a mock AS
-//     during construction, populating the storage-backed DCR store, and
-//     surfaces the same storage.DCRCredentialStore the authserver itself
-//     reads from via DCRStore(). The persisted credentials are readable
-//     by issuing a Get against the captured store while the server is
-//     still live.
-//
-// What this test does NOT cover (deferred follow-up):
-//
-//   - The full "boot, close, boot again on the same backend, observe zero
-//     /register calls on the second boot" cross-restart scenario. Closing
-//     that gap requires either miniredis-Sentinel emulation or a
-//     Docker-based Redis Sentinel cluster in the test harness, since the
-//     production restart path lives on Redis (Memory cannot be shared
-//     across two NewEmbeddedAuthServer constructors). Tracked as a
-//     follow-up; this test deliberately scopes itself to what is
-//     exercisable today against the production constructor seam.
-func TestEmbeddedAuthServer_DCRStorePersistsAcrossClose(t *testing.T) {
+// TestEmbeddedAuthServer_DCRStoreContainsResolvedCredentials verifies that the
+// owning constructor persists the upstream registration and exposes its store.
+// Reads happen before Close because this constructor owns the backend.
+func TestEmbeddedAuthServer_DCRStoreContainsResolvedCredentials(t *testing.T) {
 	t.Parallel()
 
 	server, requestCount := newMockAuthorizationServer(t)
@@ -3274,11 +3658,11 @@ func TestEmbeddedAuthServer_DCRStorePersistsAcrossClose(t *testing.T) {
 	// replica and cross-restart reuse paths depend on: that the
 	// resolution lives in storage, not in process-local cache state.
 	redirectURI := server.URL + "/oauth/callback"
-	key := storage.DCRKey{
+	key := dcrkey.Key{
 		Issuer:      server.URL,
 		UpstreamID:  server.URL,
 		RedirectURI: redirectURI,
-		ScopesHash:  storage.ScopesHash([]string{"openid", "profile"}),
+		ScopesHash:  dcrkey.ScopesHash([]string{"openid", "profile"}),
 	}
 	creds, err := persistentStore.GetDCRCredentials(context.Background(), key)
 	require.NoError(t, err,
@@ -3303,7 +3687,7 @@ func TestEmbeddedAuthServer_DCRStorePersistsAcrossClose(t *testing.T) {
 // dcr.SanitizeErrorForLog, scrubbing any query / userinfo / fragment that might
 // carry credentials in a future regression.
 type urlErrorOnCloseStorage struct {
-	storage.Storage
+	*storage.MemoryStorage
 	closeErr error
 }
 
@@ -3311,7 +3695,7 @@ func (s *urlErrorOnCloseStorage) Close() error {
 	// Intentionally drop the inner Close result: this test is about the log
 	// path, not about double-closing the inner storage. Returning the
 	// fixed error makes the slog capture deterministic.
-	_ = s.Storage.Close()
+	_ = s.MemoryStorage.Close()
 	return s.closeErr
 }
 
@@ -3366,7 +3750,7 @@ func TestWarnDeprecatedInboundGrantFields(t *testing.T) {
 
 // TestNewEmbeddedAuthServer_DeferredCleanupSanitizesLog pins the post-#5196
 // invariant that the deferred-cleanup slog.Warn at the top of
-// NewEmbeddedAuthServerWithStorage routes both closeErr and retErr through
+// NewEmbeddedAuthServer routes both closeErr and retErr through
 // dcr.SanitizeErrorForLog, so a future regression that drops the call (or that
 // changes the error chain to inline an upstream response body containing a
 // userinfo/query/fragment) cannot silently leak secrets to operator logs.
@@ -3397,8 +3781,8 @@ func TestNewEmbeddedAuthServer_DeferredCleanupSanitizesLog(t *testing.T) {
 		closeErrSecretMarker,
 	)
 	tracker := &urlErrorOnCloseStorage{
-		Storage:  storage.NewMemoryStorage(),
-		closeErr: closeErr,
+		MemoryStorage: storage.NewMemoryStorage(),
+		closeErr:      closeErr,
 	}
 
 	// Discovery endpoint returns 500 so the DCR resolver fails and the
@@ -3441,7 +3825,7 @@ func TestNewEmbeddedAuthServer_DeferredCleanupSanitizesLog(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	embed, err := NewEmbeddedAuthServerWithStorage(context.Background(), cfg, tracker)
+	embed, err := newOwnedEmbeddedAuthServer(context.Background(), cfg, tracker, embeddedAuthServerOptions{})
 	require.Error(t, err)
 	assert.Nil(t, embed)
 
@@ -3637,50 +4021,6 @@ func TestNewEmbeddedAuthServer_CanonicalInboundGrants(t *testing.T) {
 			"canonical delegate client must not disable token exchange")
 	})
 
-	// A SPIFFE-only configuration cannot be exercised through
-	// NewEmbeddedAuthServer here: RunConfig.Validate() hard-rejects a
-	// non-empty spiffe_trust_domains until a real SVID-verification
-	// consumer lands (see config.go's validateSPIFFENotYetEnforced). This
-	// test instead calls prepareInboundGrantConfiguration directly -- the
-	// package-private function NewEmbeddedAuthServer would otherwise reach
-	// after cfg.Validate() -- to prove the underlying capability logic
-	// still holds: SPIFFE client-auth presence must force
-	// Capabilities.TokenExchange true independent of the legacy/canonical
-	// token-exchange projection, so a SPIFFE-only config does not silently
-	// disable the RFC 8693 grant handler once the hard-reject above is
-	// lifted.
-	t.Run("SPIFFE client auth alone sets the token exchange capability", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := base()
-		cfg.SPIFFETrustDomains = []authserver.SPIFFETrustDomainRunConfig{{
-			Name:        "prod",
-			TrustDomain: "example.org",
-			Methods:     []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
-			BundleSource: authserver.SPIFFEBundleSourceRunConfig{
-				Type:        authserver.SPIFFEBundleSourceTypeWorkloadAPI,
-				WorkloadAPI: &authserver.SPIFFEWorkloadAPIBundleSourceRunConfig{},
-			},
-		}}
-		cfg.InboundGrants = &authserver.InboundGrantsRunConfig{
-			SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{{
-				TrustDomainRef:   "prod",
-				PrincipalPattern: "spiffe://example.org/ns/default/agent",
-				ClientID:         "spiffe-agent",
-				Methods:          []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
-				Scopes:           []string{"openid"},
-				Audiences:        []string{"https://mcp.example.com"},
-				GrantTypes:       []string{authserver.SPIFFEGrantTypeTokenExchange},
-			}},
-		}
-
-		normalized, _, spiffeTrust, err := prepareInboundGrantConfiguration(cfg, nil)
-		require.NoError(t, err)
-		require.NotNil(t, spiffeTrust)
-		assert.True(t, normalized.Capabilities.TokenExchange,
-			"SPIFFE client auth alone must not leave the token exchange capability disabled")
-	})
-
 	t.Run("inbound_grants with token_exchange omitted disables and stops advertising RFC 8693", func(t *testing.T) {
 		t.Parallel()
 
@@ -3764,11 +4104,24 @@ func TestResolveDelegateClients(t *testing.T) {
 	t.Setenv("TEST_DELEGATE_SECRET", "env-secret")
 	t.Setenv("TEST_EMPTY_DELEGATE_SECRET", "")
 
+	dir := t.TempDir()
+	badJWKSFile := filepath.Join(dir, "bad.jwks")
+	require.NoError(t, os.WriteFile(badJWKSFile, []byte("not json"), 0600))
+	jwksKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	jwksJSON, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+		Key: &jwksKey.PublicKey, KeyID: "delegate-key", Algorithm: "ES256", Use: "sig",
+	}}})
+	require.NoError(t, err)
+	goodJWKSFile := filepath.Join(dir, "good.jwks")
+	require.NoError(t, os.WriteFile(goodJWKSFile, jwksJSON, 0600))
+
 	tests := []struct {
-		name    string
-		clients []authserver.DelegateClientRunConfig
-		want    string
-		wantErr string
+		name     string
+		clients  []authserver.DelegateClientRunConfig
+		want     string
+		wantKeys int
+		wantErr  string
 	}{
 		{
 			name: "file takes precedence and is trimmed",
@@ -3806,6 +4159,30 @@ func TestResolveDelegateClients(t *testing.T) {
 			clients: []authserver.DelegateClientRunConfig{{ClientID: "delegate", ClientSecretEnvVar: "TEST_EMPTY_DELEGATE_SECRET"}},
 			wantErr: "is not set",
 		},
+		{
+			name: "private_key_jwt with missing jwks file is rejected",
+			clients: []authserver.DelegateClientRunConfig{{
+				ClientID: "delegate", TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
+				JWKSFile: filepath.Join(dir, "missing.jwks"),
+			}},
+			wantErr: "failed to read jwks file",
+		},
+		{
+			name: "private_key_jwt with malformed jwks file is rejected",
+			clients: []authserver.DelegateClientRunConfig{{
+				ClientID: "delegate", TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
+				JWKSFile: badJWKSFile,
+			}},
+			wantErr: "failed to parse jwks file",
+		},
+		{
+			name: "private_key_jwt loads keys and ignores secret references",
+			clients: []authserver.DelegateClientRunConfig{{
+				ClientID: "delegate", TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
+				JWKSFile: goodJWKSFile, ClientSecretEnvVar: "TEST_DELEGATE_SECRET",
+			}},
+			wantKeys: 1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -3823,6 +4200,91 @@ func TestResolveDelegateClients(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 			assert.Equal(t, tt.want, got[0].ClientSecret)
+			if tt.wantKeys > 0 {
+				require.NotNil(t, got[0].JSONWebKeys)
+				assert.Len(t, got[0].JSONWebKeys.Keys, tt.wantKeys)
+			}
+		})
+	}
+}
+
+// go-jose v3 accepted trailing "=" on base64url JWK members; v4 does not, so
+// an existing delegate JWKS file written with padding must still load.
+func TestLoadJWKSFile_PaddedBase64URL(t *testing.T) {
+	t.Parallel()
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	padded := base64.URLEncoding.EncodeToString(key.N.Bytes())
+	require.True(t, strings.HasSuffix(padded, "="))
+	content := fmt.Sprintf(`{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":%q,"e":"AQAB"}]}`, padded)
+
+	path := filepath.Join(t.TempDir(), "keys.jwks")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+	got, err := loadJWKSFile(path)
+	require.NoError(t, err)
+	require.Len(t, got.Keys, 1)
+	assert.True(t, key.PublicKey.Equal(got.Keys[0].Key))
+}
+
+func TestResolveDelegateClients_CarriesExchangeRefreshTokens(t *testing.T) {
+	t.Setenv("TEST_DELEGATE_REFRESH_SECRET", "0123456789abcdef0123456789abcdef")
+
+	clients := []authserver.DelegateClientRunConfig{{
+		ClientID: "delegate", ClientSecretEnvVar: "TEST_DELEGATE_REFRESH_SECRET",
+		Scopes: []string{"openid"}, Audiences: []string{"https://mcp.example.com"},
+		TokenExchange: &authserver.DelegateClientTokenExchange{
+			SelfIssuedSubjectTokens: authserver.SelfIssuedSubjectTokensRestricted,
+			SubjectTokenAudiences:   []string{"https://input.example.com"},
+			AllowedSourceClients:    []string{"tui"},
+			ExchangeRefreshTokens: &authserver.DelegateClientExchangeRefreshTokens{
+				IDJAGMaxLifetime: "12h", RefreshTokenMaxLifetime: "720h",
+			},
+		},
+	}}
+
+	got, err := resolveDelegateClients(clients)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[0].TokenExchange)
+	assert.Equal(t, []string{"https://input.example.com"}, got[0].TokenExchange.SubjectTokenAudiences)
+	require.NotNil(t, got[0].TokenExchange.ExchangeRefreshTokens)
+	assert.Equal(t, "12h", got[0].TokenExchange.ExchangeRefreshTokens.IDJAGMaxLifetime)
+	assert.Equal(t, "720h", got[0].TokenExchange.ExchangeRefreshTokens.RefreshTokenMaxLifetime)
+}
+
+func TestResolveDelegateClients_AccessTokenLifespan(t *testing.T) {
+	t.Parallel()
+	secretFile := filepath.Join(t.TempDir(), "delegate-secret")
+	require.NoError(t, os.WriteFile(secretFile, []byte("0123456789abcdef0123456789abcdef"), 0600))
+
+	tests := []struct {
+		name     string
+		lifespan string
+		want     time.Duration
+		wantErr  string
+	}{
+		{name: "omitted keeps the server lifespan", want: 0},
+		{name: "parsed", lifespan: "30s", want: 30 * time.Second},
+		{name: "zero is refused", lifespan: "0s", wantErr: "access_token_lifespan must be at least 2s"},
+		{name: "sub-second is refused", lifespan: "100ms", wantErr: "access_token_lifespan must be at least 2s"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := resolveDelegateClients([]authserver.DelegateClientRunConfig{{
+				ClientID: "delegate", ClientSecretFile: secretFile,
+				Scopes: []string{"openid"}, Audiences: []string{"https://mcp.example.com"},
+				AccessTokenLifespan: tt.lifespan,
+			}})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.want, got[0].AccessTokenLifespan)
 		})
 	}
 }
@@ -3831,6 +4293,8 @@ func TestResolveDelegateClients_ClonesPermissions(t *testing.T) {
 	clients := []authserver.DelegateClientRunConfig{{
 		ClientID: "delegate", ClientSecretEnvVar: "TEST_DELEGATE_CLONE_SECRET",
 		Scopes: []string{"openid"}, Audiences: []string{"audience"},
+		GrantTypes:   []string{oauthproto.GrantTypeTokenExchange},
+		RedirectURIs: []string{"https://client.example/callback"},
 	}}
 	t.Setenv("TEST_DELEGATE_CLONE_SECRET", "secret")
 
@@ -3838,15 +4302,17 @@ func TestResolveDelegateClients_ClonesPermissions(t *testing.T) {
 	require.NoError(t, err)
 	clients[0].Scopes[0] = "changed"
 	clients[0].Audiences[0] = "changed"
+	clients[0].GrantTypes[0] = "changed"
+	clients[0].RedirectURIs[0] = "changed"
 
 	assert.Equal(t, "openid", resolved[0].Scopes[0])
 	assert.Equal(t, "audience", resolved[0].Audiences[0])
+	assert.Equal(t, oauthproto.GrantTypeTokenExchange, resolved[0].GrantTypes[0])
+	assert.Equal(t, "https://client.example/callback", resolved[0].RedirectURIs[0])
 }
 
 // TestCloseIdleConnectionsDelegates pins that the wrapper forwards to the
-// underlying server rather than no-opping or calling Close. This is the method
-// runner-path embedders reach for when retiring a superseded server, and an
-// empty body here would pass every other test in the package.
+// underlying server for live-safe pool draining rather than calling Close.
 func TestCloseIdleConnectionsDelegates(t *testing.T) {
 	t.Parallel()
 
@@ -3867,7 +4333,7 @@ func TestCloseIdleConnectionsDelegates(t *testing.T) {
 // TestCloseIdleConnectionsWithoutCapability pins that the wrapper degrades
 // quietly when the underlying Server does not implement the optional capability,
 // and in particular that it does not fall back to Close — the two are separate
-// precisely because Close also tears down storage.
+// because Close also stops instance-owned workers.
 func TestCloseIdleConnectionsWithoutCapability(t *testing.T) {
 	t.Parallel()
 
@@ -3876,4 +4342,137 @@ func TestCloseIdleConnectionsWithoutCapability(t *testing.T) {
 
 	assert.NotPanics(t, eas.CloseIdleConnections)
 	assert.Zero(t, stub.closed.Load(), "must not fall back to Close")
+}
+
+// optionalUpstreamsStubServer reports a fixed state for its optional upstreams.
+type optionalUpstreamsStubServer struct {
+	capabilityFreeStubServer
+	optional []authserver.UpstreamAvailability
+}
+
+func (s *optionalUpstreamsStubServer) OptionalUpstreams() []authserver.UpstreamAvailability {
+	return s.optional
+}
+
+// TestOptionalUpstreamsDelegates pins that the wrapper reports the underlying
+// server's optional upstreams, and nothing when the server lacks the capability.
+func TestOptionalUpstreamsDelegates(t *testing.T) {
+	t.Parallel()
+
+	optional := []authserver.UpstreamAvailability{{Name: "secondary", Available: false}}
+	eas := &EmbeddedAuthServer{server: &optionalUpstreamsStubServer{optional: optional}}
+	assert.Equal(t, optional, eas.OptionalUpstreams())
+
+	assert.Nil(t, (&EmbeddedAuthServer{server: &capabilityFreeStubServer{}}).OptionalUpstreams())
+}
+
+// testSPIFFEAssociation returns a valid token-exchange association for the
+// "production" trust domain; callers override only the fields their case
+// cares about.
+func testSPIFFEAssociation(clientID, principal string) authserver.SPIFFEClientAuthRunConfig {
+	return authserver.SPIFFEClientAuthRunConfig{
+		TrustDomainRef:   "production",
+		PrincipalPattern: principal,
+		ClientID:         clientID,
+		Methods:          []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
+		Scopes:           []string{"openid"},
+		Resources:        []string{"https://mcp.example.com"},
+		GrantTypes:       []string{oauthproto.GrantTypeTokenExchange},
+	}
+}
+
+// storageChain lists a storage and everything below it, outermost first.
+func storageChain(stor storage.UpstreamTokenStorage) []any {
+	var chain []any
+	for current := any(stor); current != nil; {
+		chain = append(chain, current)
+		unwrapper, ok := current.(interface{ Unwrap() storage.Storage })
+		if !ok {
+			break
+		}
+		current = unwrapper.Unwrap()
+	}
+	return chain
+}
+
+func countUserKeyed(chain []any) int {
+	count := 0
+	for _, layer := range chain {
+		if _, ok := layer.(*storage.UserKeyedUpstreamStorage); ok {
+			count++
+		}
+	}
+	return count
+}
+
+func TestWithUserKeyedUpstreamStorage(t *testing.T) {
+	t.Parallel()
+
+	newTracker := func() *closeTrackingDCRStorage {
+		base := storage.NewMemoryStorage()
+		return &closeTrackingDCRStorage{
+			closeTrackingStorage: &closeTrackingStorage{Storage: base},
+			DCRCredentialStore:   base,
+		}
+	}
+
+	t.Run("borrowed storage through the exported constructor", func(t *testing.T) {
+		t.Parallel()
+		tracker := newTracker()
+		e, err := NewEmbeddedAuthServerWithStorage(t.Context(),
+			minimalRunnerConsentConfig("https://keyed-borrowed.example.com"), tracker, WithUserKeyedUpstreamStorage())
+		require.NoError(t, err)
+		chain := storageChain(e.IDPTokenStorage())
+		assert.IsType(t, &storage.UserKeyedUpstreamStorage{}, chain[0])
+		assert.Equal(t, 1, countUserKeyed(chain))
+		trackerLayers := 0
+		for _, layer := range chain {
+			if layer == any(tracker) {
+				trackerLayers++
+			}
+		}
+		assert.Equal(t, 1, trackerLayers, "Unwrap reaches the supplied storage once")
+		require.NoError(t, e.Close())
+		assert.Zero(t, tracker.closeCount.Load(), "borrowed storage is never closed")
+		require.NoError(t, tracker.Storage.Close())
+	})
+
+	t.Run("no layer without the option", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name             string
+			suppliedByCaller bool
+		}{
+			{name: "on caller-supplied storage", suppliedByCaller: true},
+			{name: "on runner-built storage"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				var (
+					e   *EmbeddedAuthServer
+					err error
+				)
+				if tt.suppliedByCaller {
+					tracker := newTracker()
+					e, err = NewEmbeddedAuthServerWithStorage(t.Context(),
+						minimalRunnerConsentConfig("https://keyed-off.example.com"), tracker)
+					t.Cleanup(func() { _ = tracker.Storage.Close() })
+				} else {
+					e, err = NewEmbeddedAuthServer(t.Context(), minimalRunnerConsentConfig("https://keyed-runner.example.com"))
+				}
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = e.Close() })
+				assert.Zero(t, countUserKeyed(storageChain(e.IDPTokenStorage())))
+			})
+		}
+	})
+
+	t.Run("runner-built storage refuses the option", func(t *testing.T) {
+		t.Parallel()
+		e, err := NewEmbeddedAuthServer(t.Context(),
+			minimalRunnerConsentConfig("https://keyed-refused.example.com"), WithUserKeyedUpstreamStorage())
+		require.Nil(t, e)
+		require.ErrorContains(t, err, "does not support user-keyed upstream storage")
+	})
 }

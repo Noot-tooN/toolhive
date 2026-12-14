@@ -18,7 +18,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/tailscale/hujson"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/stacklok/toolhive/pkg/llmgateway"
 	"github.com/stacklok/toolhive/pkg/transport/types"
@@ -75,7 +75,8 @@ const (
 	OpenCode ClientApp = "opencode"
 	// Kiro represents the Kiro AI IDE.
 	Kiro ClientApp = "kiro"
-	// Antigravity represents the Google Antigravity IDE.
+	// Antigravity represents Google Antigravity: the App, the IDE, and the
+	// Antigravity CLI (agy), which share one MCP config and skills layout.
 	Antigravity ClientApp = "antigravity"
 	// Zed represents the Zed editor.
 	Zed ClientApp = "zed"
@@ -260,6 +261,10 @@ type clientAppConfig struct {
 	// home dir and PluginsGlobalPath. Same semantics as SkillsPlatformPrefix.
 	// If nil or missing an entry for the current OS, no prefix is added.
 	PluginsPlatformPrefix map[Platform][]string
+	// ReservedPluginNames lists plugin names GetPluginPath refuses for this
+	// client, at every scope, because their directory would collide with
+	// another client's plugin storage.
+	ReservedPluginNames []string
 	// LLM gateway configuration ─────────────────────────────────────────────
 	// LLMGatewayMode identifies the gateway integration strategy (direct token
 	// helper, proxy, credential helper, or Codex auth), or "" when unsupported.
@@ -577,7 +582,9 @@ var supportedClientIntegrations = []clientAppConfig{
 			// Bedrock-compat keys (written only with --bedrock-compat). Bedrock rejects
 			// Claude Code's experimental anthropic-beta headers, so betas are disabled;
 			// the per-tier model IDs pin Bedrock inference-profile IDs. All use
-			// ClearWhenEmpty so a non-Bedrock setup removes any stale keys.
+			// ClearWhenEmpty so a non-Bedrock setup removes the keys a previous
+			// Bedrock setup wrote (ApplyConfig.ClearBedrockKeys); without one they
+			// are left as the user set them.
 			{
 				JSONPointer:    "/env/CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
 				ValueField:     "BedrockDisableExperimentalBetas",
@@ -808,21 +815,40 @@ var supportedClientIntegrations = []clientAppConfig{
 		SkillsProjectPath: []string{".kiro", skillsDirName},
 	},
 	{
-		ClientType:                    Antigravity,
-		Description:                   "Google Antigravity IDE",
+		ClientType:  Antigravity,
+		Description: "Google Antigravity (App, IDE, CLI)",
+		// The Antigravity App, IDE, and CLI (agy) all read global MCP servers
+		// from ~/.gemini/config/mcp_config.json. The older
+		// ~/.gemini/antigravity/mcp_config.json location is no longer read.
 		SettingsFile:                  "mcp_config.json",
 		MCPServersPathPrefix:          "/mcpServers",
-		RelPath:                       []string{".gemini", "antigravity"},
+		RelPath:                       []string{".gemini", "config"},
 		Extension:                     JSON,
 		IsTransportTypeFieldSupported: false,
+		// Antigravity only supports Streamable HTTP for remote servers; an SSE
+		// URL written here loads no tools. Skipping unsupported transports is
+		// tracked in https://github.com/stacklok/toolhive/issues/7408.
 		MCPServersUrlLabelMap: map[types.TransportType]string{
 			types.TransportTypeStdio:          "serverUrl",
 			types.TransportTypeSSE:            "serverUrl",
 			types.TransportTypeStreamableHTTP: "serverUrl",
 		},
-		SupportsSkills:    true,
-		SkillsGlobalPath:  []string{".agents", skillsDirName},
+		SupportsSkills: true,
+		// Global skills live beside mcp_config.json and are read by the App,
+		// IDE, and CLI; workspace skills use <project>/.agents/skills.
+		SkillsGlobalPath:  []string{".gemini", "config", skillsDirName},
 		SkillsProjectPath: []string{".agents", skillsDirName},
+		SupportsPlugins:   true,
+		// Antigravity loads drop-in plugin directories from
+		// ~/.gemini/config/plugins/<name> and <project>/.agents/plugins/<name>.
+		PluginsGlobalPath:  []string{".gemini", "config", "plugins"},
+		PluginsProjectPath: []string{".agents", "plugins"},
+		// The project path shares its parent with Codex's marketplace root:
+		// <project>/.agents/plugins/toolhive is the Codex adapter's
+		// marketplace directory (marketplaceName in pkg/plugins/adapters),
+		// holding every Codex plugin. Reserving the name at both scopes keeps
+		// install snapshot/restore and uninstall from ever resolving to it.
+		ReservedPluginNames: []string{"toolhive"},
 	},
 	{
 		ClientType:           Zed,
@@ -1156,17 +1182,6 @@ func IsValidClient(clientType string) bool {
 		}
 	}
 	return false
-}
-
-// GetClientDescription returns the description for a given client type.
-// Returns an empty string if the client type is not found.
-func GetClientDescription(clientType ClientApp) string {
-	for _, config := range supportedClientIntegrations {
-		if config.ClientType == clientType {
-			return config.Description
-		}
-	}
-	return ""
 }
 
 // GetClientDeprecation returns the deprecation warning message for a client type

@@ -62,9 +62,9 @@ func PreflightSPIFFEStaticClientCollisions(ctx context.Context, base Storage, cl
 // client ID in base's durable backend using an inert placeholder (see
 // staticClientPlaceholder) — never the real SPIFFE client. Reconciliation is
 // idempotent: a restart with unchanged association config reconstructs the
-// identical placeholder and succeeds silently; a collision with a DCR-issued
-// client, or with a durably-claimed placeholder for a *different* association
-// at the same ID, fails loudly.
+// identical placeholder and succeeds silently; a changed association replaces
+// the stored placeholder with an operator-visible WARN; a collision with a
+// DCR-issued client or a non-placeholder configured client fails loudly.
 //
 // This closes a cross-replica race that a read-only GetClient check cannot:
 // with Redis and multiple replicas, an older/still-rolling replica without
@@ -84,21 +84,21 @@ func preflightDurableCollisions(ctx context.Context, base Storage, clients map[s
 	return nil
 }
 
-// resourceScopedClient is implemented by fosite.Client types (e.g.
+// ResourceScopedClient is implemented by fosite.Client types (e.g.
 // registration.SPIFFEClient) that maintain an RFC 8707 resource allowlist
-// independent of GetAudience's audience allowlist. This mirrors the
-// identically-shaped interface in pkg/authserver/server/tokenexchange -- both
-// packages match it structurally against the same concrete client types
-// without either importing the other's unexported interface.
-type resourceScopedClient interface {
+// independent of GetAudience's audience allowlist. It mirrors
+// server.ResourceScopedClient. This package keeps its own copy so storage does
+// not depend on the server package; both match the same concrete client types
+// structurally.
+type ResourceScopedClient interface {
 	Resources() []string
 }
 
-// spiffeIdentityClient is implemented by fosite.Client types (e.g.
+// SPIFFEIdentityClient is implemented by fosite.Client types (e.g.
 // spiffeStaticClient) that carry a durable SPIFFE association identity
-// fingerprint independent of OAuth policy. Mirrors resourceScopedClient's
-// structural-matching pattern above.
-type spiffeIdentityClient interface {
+// fingerprint covering trust domain ref, principal, grant types and methods.
+// Mirrors ResourceScopedClient's structural-matching pattern above.
+type SPIFFEIdentityClient interface {
 	IdentityFingerprint() string
 }
 
@@ -130,11 +130,21 @@ type inertPlaceholderClient struct {
 	identityFingerprint string
 }
 
+// NewInertPlaceholderClient wraps client as the inert placeholder that
+// IsReservedPlaceholder detects.
+func NewInertPlaceholderClient(
+	client *fosite.DefaultClient,
+	resources []string,
+	identityFingerprint string,
+) fosite.Client {
+	return inertPlaceholderClient{DefaultClient: client, resources: resources, identityFingerprint: identityFingerprint}
+}
+
 func (inertPlaceholderClient) GetGrantTypes() fosite.Arguments    { return nil }
 func (inertPlaceholderClient) GetResponseTypes() fosite.Arguments { return nil }
 
 // Resources returns the placeholder's RFC 8707 resource allowlist, satisfying
-// resourceScopedClient so the fingerprint comparison (see clientFingerprint)
+// ResourceScopedClient so the fingerprint comparison (see ClientFingerprint)
 // distinguishes associations that differ only in their resource allowlist.
 // Returns a defensive copy, matching SPIFFEClient.Resources and
 // SPIFFEAuthorizationPolicy.Resources.
@@ -142,11 +152,11 @@ func (c inertPlaceholderClient) Resources() []string { return slices.Clone(c.res
 
 func (c inertPlaceholderClient) IdentityFingerprint() string { return c.identityFingerprint }
 
-// isReservedPlaceholder reports whether client is a staticClientPlaceholder
+// IsReservedPlaceholder reports whether client is a staticClientPlaceholder
 // value, letting buildStoredClient (redis.go) mark the persisted row so
 // clientFromStored can restore the same inert wrapper on read-back. Mirrors
 // registration.DCRIssued's marker-detection pattern.
-func isReservedPlaceholder(client fosite.Client) bool {
+func IsReservedPlaceholder(client fosite.Client) bool {
 	_, ok := client.(inertPlaceholderClient)
 	return ok
 }
@@ -161,24 +171,24 @@ func isReservedPlaceholder(client fosite.Client) bool {
 // server registers, and it carries no secret. This guarantee holds on every
 // backend, including a bare read-back from Redis by a replica with no SPIFFE
 // overlay — see inertPlaceholderClient and storedClient.Reserved. It keeps
-// the real client's Scopes, Audience, (RFC 8707) Resources, and SPIFFE
-// association identity fingerprint so the fingerprint comparison in
-// ReconcileConfiguredClient can distinguish "same association, restarted"
-// (idempotent) from "different, colliding association at this ID" (a loud
-// failure).
+// the real client's Scopes, Audience (nil for SPIFFE clients), (RFC 8707) Resources,
+// and SPIFFE association identity fingerprint (covering trust domain ref, principal,
+// grant types and methods) so ReconcileConfiguredClient can tell
+// "same association, restarted" (silent) from "changed association"
+// (replaced, with a WARN).
 // Scopes and Audience are taken directly from actual.GetScopes() /
 // GetAudience() without an extra defensive clone here: the only production
 // caller (registration.SPIFFEClient) already returns a fresh slice.Clone
-// from both getters (see its doc comments), so there is no live backing
-// array to alias. The same applies to Resources() when actual implements
-// resourceScopedClient; a client that doesn't (falls back to nil).
+// of its scopes and nil audience (see its doc comments), so there is no live
+// backing array to alias. The same applies to Resources() when actual implements
+// ResourceScopedClient; a client that doesn't (falls back to nil).
 func staticClientPlaceholder(actual fosite.Client) fosite.Client {
 	var resources []string
 	var identityFingerprint string
-	if rc, ok := actual.(resourceScopedClient); ok {
+	if rc, ok := actual.(ResourceScopedClient); ok {
 		resources = rc.Resources()
 	}
-	if identity, ok := actual.(spiffeIdentityClient); ok {
+	if identity, ok := actual.(SPIFFEIdentityClient); ok {
 		identityFingerprint = identity.IdentityFingerprint()
 	}
 	return inertPlaceholderClient{

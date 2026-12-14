@@ -24,12 +24,201 @@ import (
 
 	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 )
+
+func TestExchangeGrantLive(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour)
+	past := now.Add(-time.Hour)
+
+	tests := []struct {
+		name    string
+		grant   ExchangeGrant
+		wantErr error
+	}{
+		{
+			name:  "live",
+			grant: ExchangeGrant{ExpiresAt: future},
+		},
+		{
+			name:    "expired",
+			grant:   ExchangeGrant{ExpiresAt: past},
+			wantErr: ErrExpired,
+		},
+		{
+			name:    "revoked",
+			grant:   ExchangeGrant{ExpiresAt: future, RevokedAt: past},
+			wantErr: ErrRevoked,
+		},
+		{
+			name:    "revoked and expired reports revoked",
+			grant:   ExchangeGrant{ExpiresAt: past, RevokedAt: past},
+			wantErr: ErrRevoked,
+		},
+		{
+			name:    "zero expiry counts as expired",
+			grant:   ExchangeGrant{},
+			wantErr: ErrExpired,
+		},
+		{
+			name:  "now equal to expiry is still live",
+			grant: ExchangeGrant{ExpiresAt: now},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := tt.grant.Live(now)
+			if tt.wantErr == nil {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, tt.wantErr)
+		})
+	}
+}
+
+// grantMapStore is an ExchangeGrantStorage that serves grants from a map. A
+// signature in errs fails with that error; one in neither map is not found.
+// Only GetExchangeGrant is implemented.
+type grantMapStore struct {
+	ExchangeGrantStorage
+	grants map[string]*ExchangeGrant
+	errs   map[string]error
+}
+
+func (s grantMapStore) GetExchangeGrant(_ context.Context, signature string) (*ExchangeGrant, error) {
+	if err := s.errs[signature]; err != nil {
+		return nil, err
+	}
+	g, ok := s.grants[signature]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return g, nil
+}
+
+func TestLiveExchangeGrant(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour)
+	past := now.Add(-time.Hour)
+	errStore := errors.New("store down")
+
+	child := func(expiresAt, revokedAt time.Time) *ExchangeGrant {
+		return &ExchangeGrant{Signature: "child", ParentSignature: "parent", ExpiresAt: expiresAt, RevokedAt: revokedAt}
+	}
+	parent := func(expiresAt, revokedAt time.Time) *ExchangeGrant {
+		return &ExchangeGrant{Signature: "parent", ExpiresAt: expiresAt, RevokedAt: revokedAt}
+	}
+
+	tests := []struct {
+		name      string
+		grants    map[string]*ExchangeGrant
+		errs      map[string]error
+		wantErr   error
+		wantGrant bool
+	}{
+		{
+			name:      "child and parent live",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{}), "parent": parent(future, time.Time{})},
+			wantGrant: true,
+		},
+		{
+			name:      "no parent",
+			grants:    map[string]*ExchangeGrant{"child": {Signature: "child", ExpiresAt: future}},
+			wantGrant: true,
+		},
+		{
+			name:      "child expired",
+			grants:    map[string]*ExchangeGrant{"child": child(past, time.Time{}), "parent": parent(future, time.Time{})},
+			wantErr:   ErrExpired,
+			wantGrant: true,
+		},
+		{
+			name:      "child revoked",
+			grants:    map[string]*ExchangeGrant{"child": child(future, past), "parent": parent(future, time.Time{})},
+			wantErr:   ErrRevoked,
+			wantGrant: true,
+		},
+		{
+			name:      "child revoked and expired reports expired",
+			grants:    map[string]*ExchangeGrant{"child": child(past, past), "parent": parent(future, time.Time{})},
+			wantErr:   ErrExpired,
+			wantGrant: true,
+		},
+		{
+			name:      "parent missing",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{})},
+			wantErr:   ErrParentNotLive,
+			wantGrant: true,
+		},
+		{
+			name:      "parent revoked",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{}), "parent": parent(future, past)},
+			wantErr:   ErrParentNotLive,
+			wantGrant: true,
+		},
+		{
+			name:      "parent expired",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{}), "parent": parent(past, time.Time{})},
+			wantErr:   ErrParentNotLive,
+			wantGrant: true,
+		},
+		{
+			name:    "child missing",
+			grants:  map[string]*ExchangeGrant{},
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "child store error passes through",
+			errs:    map[string]error{"child": errStore},
+			wantErr: errStore,
+		},
+		{
+			name:      "parent store error passes through",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{})},
+			errs:      map[string]error{"parent": errStore},
+			wantErr:   errStore,
+			wantGrant: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := LiveExchangeGrant(t.Context(), grantMapStore{grants: tt.grants, errs: tt.errs}, "child", now)
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+				if !errors.Is(tt.wantErr, ErrParentNotLive) {
+					assert.NotErrorIs(t, err, ErrParentNotLive)
+				}
+			}
+			if tt.wantGrant {
+				require.NotNil(t, got)
+				assert.Equal(t, "child", got.Signature)
+			} else {
+				assert.Nil(t, got)
+			}
+		})
+	}
+}
 
 func TestNotFoundRFC6749Error(t *testing.T) {
 	t.Parallel()
 
-	err := notFoundRFC6749Error("item not found")
+	err := NotFoundRFC6749Error("item not found")
 	assert.ErrorIs(t, err, ErrNotFound)
 	assert.ErrorIs(t, err, fosite.ErrNotFound)
 
@@ -120,7 +309,11 @@ func TestUpstreamTokenRowIDResolution(t *testing.T) {
 		delimiterRowsDistinct bool
 	}{
 		{name: "memory", resolver: NewMemoryStorage(), delimiterRowsDistinct: true},
-		{name: "redis", resolver: &RedisStorage{}},
+		{name: "redis", resolver: func() UpstreamTokenStorage {
+			s, _ := newTestRedisStorage(t)
+			t.Cleanup(func() { _ = s.Close() })
+			return s
+		}()},
 	}
 
 	for _, tt := range tests {
@@ -177,52 +370,30 @@ func TestUpstreamTokenRowIDResolution(t *testing.T) {
 	}
 }
 
-func TestDefaultConfig(t *testing.T) {
-	t.Parallel()
-
-	cfg := DefaultConfig()
-
-	if cfg == nil {
-		t.Fatal("DefaultConfig() returned nil")
-		return
-	}
-
-	if cfg.Type != TypeMemory {
-		t.Errorf("DefaultConfig().Type = %q, want %q", cfg.Type, TypeMemory)
-	}
-}
-
-// TestClientFingerprintFieldsAreJustified is a drift guard over
-// clientFingerprint's field set: every field must carry a one-sentence
-// justification here, so a field added to clientFingerprint without a
-// matching entry fails loudly instead of silently compiling green. Unlike a
-// bare []string of names, an unjustified addition can't be satisfied by
-// just appending the name — the reviewer has to say why the field belongs in
-// the identity comparison.
-//
-// Listing a field here is not enough on its own: a field added to the struct
-// and to this map, but never wired into equal(), previously still passed
-// this test (only a memory-backend collision test happened to catch it).
-// The second half of this test closes that gap by constructing, for every
-// justified field, two fingerprints that differ ONLY in that field and
-// asserting equal() reports them as different -- proving each field actually
-// participates in the comparison, not just that it exists on the struct.
+// TestClientFingerprintFieldsAreJustified is a drift guard: every
+// ClientFingerprint field needs a justification here, and a fingerprint
+// differing only in that field must trip policyChanged (the replacement WARN)
+// or, for public and reserved, ConfiguredClientConflict.
 func TestClientFingerprintFieldsAreJustified(t *testing.T) {
 	t.Parallel()
 
 	justifications := map[string]string{
-		"scopes":        "a different OAuth scope set is a different logical client authorization",
-		"audience":      "a different RFC 8707/8693 audience allowlist is a different logical client authorization",
-		"grantTypes":    "a different grant-type set is a different logical client capability",
-		"responseTypes": "a different response-type set is a different logical client capability",
-		"resources":     "a different RFC 8707 resource allowlist is a different logical client authorization",
-		"identityFingerprint": "a different SPIFFE association identity (trust domain, principal, methods) " +
-			"behind the same client ID is a different logical client authorization",
-		"public": "public vs. confidential is a different logical client class",
+		"Scopes":                  "a changed scope set is a changed client policy, reported in the replacement WARN",
+		"Audience":                "a changed audience allowlist is a changed client policy, reported in the replacement WARN",
+		"GrantTypes":              "a changed grant-type set is a changed client policy, reported in the replacement WARN",
+		"ResponseTypes":           "deliberately ignored: no conflict or WARN acts on a response-type change",
+		"RedirectURIs":            "placeholders carry no redirect URIs; one appearing is a different client",
+		"TokenEndpointAuthMethod": "placeholders never carry an auth method; one appearing is a different client",
+		"Resources":               "a changed RFC 8707 resource allowlist is reported in the replacement WARN",
+		"IdentityFingerprint": "a different SPIFFE association identity (trust domain, principal, grant types, methods) " +
+			"behind the same placeholder ID is reported in the replacement WARN",
+		"Public": "public vs. confidential is a different client class, refused for non-reserved clients",
+		"Reserved": "a SPIFFE-reserved placeholder and an ordinary configured client at the same ID " +
+			"are different kinds of client, whatever their other fields say",
 	}
 
 	var gotFields []string
-	for _, f := range reflect.VisibleFields(reflect.TypeOf(clientFingerprint{})) {
+	for _, f := range reflect.VisibleFields(reflect.TypeOf(ClientFingerprint{})) {
 		gotFields = append(gotFields, f.Name)
 	}
 
@@ -233,18 +404,20 @@ func TestClientFingerprintFieldsAreJustified(t *testing.T) {
 	}
 
 	assert.ElementsMatchf(t, wantFields, gotFields,
-		"clientFingerprint's field set changed (got %v); add or remove a justification entry in this test "+
-			"and confirm the new field is actually wired into fingerprintOfClient and storedClient.fingerprint",
+		"ClientFingerprint's field set changed (got %v); add or remove a justification entry in this test "+
+			"and confirm the new field is actually wired into FingerprintOfClient and storedClient.fingerprint",
 		gotFields)
 
-	base := clientFingerprint{
-		scopes:              []string{"scope-a"},
-		audience:            []string{"audience-a"},
-		grantTypes:          []string{"grant-a"},
-		responseTypes:       []string{"response-a"},
-		resources:           []string{"resource-a"},
-		identityFingerprint: "identity-a",
-		public:              false,
+	base := ClientFingerprint{
+		Scopes:              []string{"scope-a"},
+		Audience:            []string{"audience-a"},
+		GrantTypes:          []string{"grant-a"},
+		ResponseTypes:       []string{"response-a"},
+		RedirectURIs:        []string{"https://a.example/cb"},
+		Resources:           []string{"resource-a"},
+		IdentityFingerprint: "identity-a",
+		Public:              false,
+		Reserved:            false,
 	}
 
 	for name := range justifications {
@@ -252,27 +425,345 @@ func TestClientFingerprintFieldsAreJustified(t *testing.T) {
 			t.Parallel()
 
 			other := base
+			conflict := false
 			switch name {
-			case "scopes":
-				other.scopes = []string{"scope-b"}
-			case "audience":
-				other.audience = []string{"audience-b"}
-			case "grantTypes":
-				other.grantTypes = []string{"grant-b"}
-			case "responseTypes":
-				other.responseTypes = []string{"response-b"}
-			case "resources":
-				other.resources = []string{"resource-b"}
-			case "identityFingerprint":
-				other.identityFingerprint = "identity-b"
-			case "public":
-				other.public = !base.public
+			case "Scopes":
+				other.Scopes = []string{"scope-b"}
+			case "Audience":
+				other.Audience = []string{"audience-b"}
+			case "GrantTypes":
+				other.GrantTypes = []string{"grant-b"}
+			case "ResponseTypes":
+				other.ResponseTypes = []string{"response-b"}
+			case "RedirectURIs":
+				other.RedirectURIs = []string{"https://b.example/cb"}
+			case "TokenEndpointAuthMethod":
+				other.TokenEndpointAuthMethod = "private_key_jwt"
+			case "Resources":
+				other.Resources = []string{"resource-b"}
+			case "IdentityFingerprint":
+				other.IdentityFingerprint = "identity-b"
+			case "Public":
+				other.Public = !base.Public
+				conflict = true
+			case "Reserved":
+				other.Reserved = !base.Reserved
+				conflict = true
 			default:
 				t.Fatalf("field %q has a justification but no wiring check in this test -- add one", name)
 			}
 
-			assert.False(t, base.equal(other),
-				"clientFingerprint.equal() must report a mismatch when only %q differs", name)
+			if conflict {
+				require.ErrorIs(t, ConfiguredClientConflict("client-1", base, other), ErrAlreadyExists)
+				return
+			}
+			assert.Equal(t, name != "ResponseTypes", base.policyChanged(other),
+				"policyChanged() must report a change when only %q differs", name)
+		})
+	}
+}
+
+func TestConfiguredClientConflict(t *testing.T) {
+	t.Parallel()
+
+	delegate := ClientFingerprint{
+		Scopes:        []string{"a"},
+		Audience:      []string{"aud-a"},
+		GrantTypes:    []string{"urn:ietf:params:oauth:grant-type:token-exchange"},
+		ResponseTypes: []string{},
+	}
+	placeholder := ClientFingerprint{
+		Scopes:              []string{"a"},
+		Audience:            []string{"aud-a"},
+		Resources:           []string{"res-a"},
+		IdentityFingerprint: "id-a",
+		Reserved:            true,
+	}
+	with := func(f ClientFingerprint, mutate func(*ClientFingerprint)) ClientFingerprint {
+		mutate(&f)
+		return f
+	}
+
+	tests := []struct {
+		name     string
+		existing ClientFingerprint
+		incoming ClientFingerprint
+		wantErr  string
+	}{
+		{
+			name:     "placeholder with empty identity existing, delegate incoming, is refused",
+			existing: with(placeholder, func(f *ClientFingerprint) { f.IdentityFingerprint = "" }),
+			incoming: delegate,
+			wantErr:  "stored row is a SPIFFE-reserved placeholder",
+		},
+		{
+			name:     "delegate existing, placeholder with empty identity incoming, is refused",
+			existing: delegate,
+			incoming: with(placeholder, func(f *ClientFingerprint) { f.IdentityFingerprint = "" }),
+			wantErr:  "incoming client is SPIFFE-reserved",
+		},
+		{
+			name:     "identical placeholders are idempotent",
+			existing: placeholder,
+			incoming: placeholder,
+		},
+		{
+			name:     "reserved placeholders replace each other whatever differs",
+			existing: placeholder,
+			incoming: with(placeholder, func(f *ClientFingerprint) {
+				f.Scopes = []string{"a", "b"}
+				f.Resources = []string{"res-b"}
+				f.IdentityFingerprint = "id-b"
+			}),
+		},
+		{
+			name:     "identical delegates are idempotent",
+			existing: delegate,
+			incoming: delegate,
+		},
+		{
+			name:     "delegate scope change replaces",
+			existing: delegate,
+			incoming: with(delegate, func(f *ClientFingerprint) { f.Scopes = []string{"a", "b"} }),
+		},
+		{
+			name:     "delegates differing only in resources and identity still replace",
+			existing: delegate,
+			incoming: with(delegate, func(f *ClientFingerprint) {
+				f.Resources = []string{"res-x"}
+				f.IdentityFingerprint = "id-x"
+			}),
+		},
+		{
+			name:     "confidential to public flip is refused",
+			existing: delegate,
+			incoming: with(delegate, func(f *ClientFingerprint) { f.Public = true }),
+			wantErr:  "public and confidential clients cannot replace each other",
+		},
+		{
+			name:     "public to confidential flip is refused",
+			existing: with(delegate, func(f *ClientFingerprint) { f.Public = true }),
+			incoming: delegate,
+			wantErr:  "public and confidential clients cannot replace each other",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := ConfiguredClientConflict("client-1", tt.existing, tt.incoming)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrAlreadyExists)
+			assert.Contains(t, err.Error(), "different configured client")
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.Contains(t, err.Error(), "client-1")
+		})
+	}
+}
+
+func TestClientFingerprintPolicyChanged(t *testing.T) {
+	t.Parallel()
+
+	base := ClientFingerprint{Scopes: []string{"a", "b"}, Audience: []string{"x"}}
+
+	tests := []struct {
+		name  string
+		other ClientFingerprint
+		want  bool
+	}{
+		{name: "identical is unchanged", other: base, want: false},
+		{
+			name:  "reordered sets are unchanged",
+			other: ClientFingerprint{Scopes: []string{"b", "a"}, Audience: []string{"x"}},
+			want:  false,
+		},
+		{name: "scope change is a policy change", other: ClientFingerprint{Scopes: []string{"a"}, Audience: []string{"x"}}, want: true},
+		{
+			name:  "audience change is a policy change",
+			other: ClientFingerprint{Scopes: []string{"a", "b"}, Audience: []string{"y"}},
+			want:  true,
+		},
+		{
+			name: "grant type change is a policy change",
+			other: ClientFingerprint{
+				Scopes: []string{"a", "b"}, Audience: []string{"x"}, GrantTypes: []string{"g"},
+			},
+			want: true,
+		},
+		{
+			name: "auth method change is a policy change",
+			other: ClientFingerprint{
+				Scopes: []string{"a", "b"}, Audience: []string{"x"}, TokenEndpointAuthMethod: "private_key_jwt",
+			},
+			want: true,
+		},
+		{
+			name: "redirect URI change is a policy change",
+			other: ClientFingerprint{
+				Scopes: []string{"a", "b"}, Audience: []string{"x"}, RedirectURIs: []string{"https://a.example/cb"},
+			},
+			want: true,
+		},
+		{
+			name: "resources change is a policy change",
+			other: ClientFingerprint{
+				Scopes: []string{"a", "b"}, Audience: []string{"x"}, Resources: []string{"https://r.example"},
+			},
+			want: true,
+		},
+		{
+			name: "SPIFFE identity change is a policy change",
+			other: ClientFingerprint{
+				Scopes: []string{"a", "b"}, Audience: []string{"x"}, IdentityFingerprint: "id-b",
+			},
+			want: true,
+		},
+		{
+			name: "response type change alone is not a policy change",
+			other: ClientFingerprint{
+				Scopes: []string{"a", "b"}, Audience: []string{"x"}, ResponseTypes: []string{"code"},
+			},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, base.policyChanged(tt.other))
+		})
+	}
+}
+
+func TestClientFingerprintPolicyChanged_RedirectURIs(t *testing.T) {
+	t.Parallel()
+
+	base := ClientFingerprint{RedirectURIs: []string{"https://a.example/cb", "https://b.example/cb"}}
+
+	assert.False(t, base.policyChanged(ClientFingerprint{
+		RedirectURIs: []string{"https://b.example/cb", "https://a.example/cb", "https://a.example/cb"},
+	}), "reordering or duplicating redirect URIs is not a change")
+	assert.True(t, base.policyChanged(ClientFingerprint{RedirectURIs: []string{"https://a.example/cb"}}))
+	assert.True(t, base.policyChanged(ClientFingerprint{}))
+}
+
+func TestProviderIdentityBindingHelpers(t *testing.T) {
+	t.Parallel()
+
+	const (
+		iss = "https://idp.example.com"
+		sub = "sub"
+	)
+
+	tests := []struct {
+		name          string
+		identity      *ProviderIdentity
+		wantUnstamped bool
+		wantMatches   bool
+	}{
+		{name: "nil identity", identity: nil},
+		{name: "unstamped", identity: &ProviderIdentity{}, wantUnstamped: true},
+		{name: "half-stamped issuer only", identity: &ProviderIdentity{Issuer: iss}},
+		{name: "half-stamped claim only", identity: &ProviderIdentity{SubjectClaim: sub}},
+		{name: "matching binding", identity: &ProviderIdentity{Issuer: iss, SubjectClaim: sub}, wantMatches: true},
+		{name: "different issuer", identity: &ProviderIdentity{Issuer: "https://other.example.com", SubjectClaim: sub}},
+		{name: "different claim", identity: &ProviderIdentity{Issuer: iss, SubjectClaim: "oid"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.wantUnstamped, tt.identity.IsUnstamped())
+			assert.Equal(t, tt.wantMatches, tt.identity.MatchesBinding(iss, sub))
+		})
+	}
+
+	// Empty expected issuer or claim never matches, even an unstamped row.
+	assert.False(t, (&ProviderIdentity{}).MatchesBinding("", ""))
+	assert.False(t, (&ProviderIdentity{Issuer: iss, SubjectClaim: sub}).MatchesBinding("", sub))
+	assert.False(t, (&ProviderIdentity{Issuer: iss, SubjectClaim: sub}).MatchesBinding(iss, ""))
+}
+
+// resourceIdentityClient is a non-placeholder client that implements both
+// ResourceScopedClient and SPIFFEIdentityClient, so only the reserved gate in
+// FingerprintOfClient keeps its values out of the fingerprint.
+type resourceIdentityClient struct {
+	*fosite.DefaultClient
+	resources []string
+	identity  string
+}
+
+func (c resourceIdentityClient) Resources() []string         { return c.resources }
+func (c resourceIdentityClient) IdentityFingerprint() string { return c.identity }
+
+func TestClientFingerprintReservedWiring(t *testing.T) {
+	t.Parallel()
+
+	placeholder := inertPlaceholderClient{
+		DefaultClient:       &fosite.DefaultClient{ID: "p", Scopes: []string{"a"}},
+		resources:           []string{"res-a"},
+		identityFingerprint: "id-a",
+	}
+	nonPlaceholder := resourceIdentityClient{
+		DefaultClient: &fosite.DefaultClient{ID: "d", Scopes: []string{"a"}},
+		resources:     []string{"res-a"},
+		identity:      "id-a",
+	}
+
+	t.Run("placeholder reads resources and identity", func(t *testing.T) {
+		t.Parallel()
+		got := FingerprintOfClient(placeholder)
+		assert.True(t, got.Reserved)
+		assert.Equal(t, []string{"res-a"}, got.Resources)
+		assert.Equal(t, "id-a", got.IdentityFingerprint)
+	})
+
+	t.Run("non-placeholder ignores resources and identity", func(t *testing.T) {
+		t.Parallel()
+		got := FingerprintOfClient(nonPlaceholder)
+		assert.False(t, got.Reserved)
+		assert.Empty(t, got.Resources)
+		assert.Empty(t, got.IdentityFingerprint)
+	})
+}
+
+func TestRevokedGrantTTL_OutlivesRefreshTokenLifespanCap(t *testing.T) {
+	t.Parallel()
+
+	assert.Greater(t, RevokedGrantTTL, server.MaxRefreshTokenLifespan,
+		"a marker that expires before the longest refresh token would reopen the successor gap")
+	assert.Greater(t, RevokedGrantTTL, DefaultRefreshTokenTTL)
+}
+
+func TestValidateRegisterableClientID(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		id       string
+		reserved bool
+	}{
+		{name: "ordinary client ID", id: "agent-client"},
+		{name: "DCR-style UUID", id: "0b6c1a7e-3f39-4d2c-9a43-0d6f6a1d2c11"},
+		{name: "CIMD URL", id: "https://client.example.com/metadata.json"},
+		{name: "synthetic prefix", id: SyntheticClientIDPrefix + "delegate", reserved: true},
+		{name: "SPIFFE ID", id: "spiffe://example.org/ns/default/agent", reserved: true},
+		{name: "upper-case spiffe prefix", id: "SPIFFE:agent", reserved: true},
+		{name: "spiffe in the middle", id: "my-spiffe:agent"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateRegisterableClientID(tt.id)
+			if tt.reserved {
+				require.ErrorIs(t, err, ErrReservedClientID)
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }

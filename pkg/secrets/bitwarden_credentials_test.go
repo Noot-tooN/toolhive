@@ -15,7 +15,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive/pkg/secrets"
-	"github.com/stacklok/toolhive/pkg/secrets/clients"
+	"github.com/stacklok/toolhive/pkg/secrets/clients/bitwarden"
 	"github.com/stacklok/toolhive/pkg/secrets/keyring"
 	secretmocks "github.com/stacklok/toolhive/pkg/secrets/mocks"
 )
@@ -79,7 +79,7 @@ func TestBitwardenCredentialsSave(t *testing.T) {
 		{name: "validation failure does not overwrite saved token", mode: "failure", token: credentialTestToken, err: "validate Bitwarden access token"},
 		{name: "empty input does not touch store", token: "", err: "valid access token"},
 		{name: "multiline input does not touch store", token: "token\nsecond", err: "valid access token"},
-		{name: "oversized input does not touch store", token: strings.Repeat("t", clients.BitwardenAccessTokenLimit+1), err: "valid access token"},
+		{name: "oversized input does not touch store", token: strings.Repeat("t", bitwarden.AccessTokenLimit+1), err: "valid access token"},
 		{name: "storage failure is sanitized", mode: "success", token: credentialTestToken, store: true, storeErr: errors.New(credentialTestToken), err: "cannot save"},
 		{name: "cancellation does not overwrite saved token", mode: "success", token: credentialTestToken, cancel: true, err: "interrupted"},
 	} {

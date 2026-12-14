@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"slices"
 
+	"github.com/stacklok/toolhive-core/env"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
@@ -16,6 +19,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers/cedar"
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/vmcp/callbinding"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
 
@@ -59,6 +63,7 @@ func NewIncomingAuthMiddleware(
 	upstreamReader upstreamtoken.TokenReader,
 	keyProvider keys.PublicKeyProvider,
 	embeddedAuthServerIssuer string,
+	opts ...IncomingAuthOption,
 ) (
 	authMw func(http.Handler) http.Handler,
 	authzMw func(http.Handler) http.Handler,
@@ -69,12 +74,17 @@ func NewIncomingAuthMiddleware(
 		return nil, nil, nil, fmt.Errorf("incoming auth config is required")
 	}
 
+	var options incomingAuthOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+
 	var authMiddleware func(http.Handler) http.Handler
 
 	switch cfg.Type {
 	case "oidc":
 		authMiddleware, authInfoHandler, err = newOIDCAuthMiddleware(
-			ctx, cfg.OIDC, upstreamReader, keyProvider, embeddedAuthServerIssuer)
+			ctx, cfg.OIDC, upstreamReader, keyProvider, embeddedAuthServerIssuer, options.callBinding)
 	case "local":
 		authMiddleware, authInfoHandler, err = newLocalAuthMiddleware(ctx)
 	case "anonymous":
@@ -124,6 +134,24 @@ func NewIncomingAuthMiddleware(
 	}
 
 	return composedAuth, authzMiddleware, authInfoHandler, nil
+}
+
+// IncomingAuthOption configures NewIncomingAuthMiddleware.
+type IncomingAuthOption func(*incomingAuthOptions)
+
+type incomingAuthOptions struct {
+	callBinding *callbinding.Binding
+}
+
+// WithCallBinding gives the OIDC token validator the call binding that the
+// vMCP server enforces, so it accepts the messages that belong to a call that
+// outlives its token (callbinding.Binding.TokenValidatorOption). Pass the same
+// Binding as the server's CallBinding. It has no effect on local or anonymous
+// incoming auth, whose identities never carry an expiring call-bound token.
+func WithCallBinding(binding *callbinding.Binding) IncomingAuthOption {
+	return func(o *incomingAuthOptions) {
+		o.callBinding = binding
+	}
 }
 
 // newCedarAuthzMiddleware creates Cedar authorization middleware from vMCP config.
@@ -184,9 +212,10 @@ func buildCedarAuthzConfig(authzCfg *config.AuthzConfig) (*authz.Config, error) 
 	// Build the Cedar config structure expected by the authorizer factory.
 	// PrimaryUpstreamProvider is forwarded so Cedar evaluates claims from the
 	// upstream IDP token when the embedded auth server is active.
-	// GroupClaimName, RoleClaimName, and GroupEntityType plumb the enterprise
-	// JWT-to-entity mapping (groups/roles claims → Cedar parent UIDs) through
-	// to the authorizer.
+	// GroupClaimName, RoleClaimName, GroupEntityType, and MultiValuedClaims
+	// plumb the enterprise JWT-to-entity mapping (groups/roles claims → Cedar
+	// parent UIDs) and multi-valued claim normalization through to the
+	// authorizer.
 	cedarConfig := cedar.Config{
 		Version: "1.0",
 		Type:    cedar.ConfigType,
@@ -197,6 +226,7 @@ func buildCedarAuthzConfig(authzCfg *config.AuthzConfig) (*authz.Config, error) 
 			GroupClaimName:          authzCfg.GroupClaimName,
 			RoleClaimName:           authzCfg.RoleClaimName,
 			GroupEntityType:         authzCfg.GroupEntityType,
+			MultiValuedClaims:       authzCfg.MultiValuedClaims,
 		},
 	}
 
@@ -216,6 +246,7 @@ func newOIDCAuthMiddleware(
 	reader upstreamtoken.TokenReader,
 	keyProvider keys.PublicKeyProvider,
 	embeddedAuthServerIssuer string,
+	callBinding *callbinding.Binding,
 ) (func(http.Handler) http.Handler, http.Handler, error) {
 	if oidcCfg == nil {
 		return nil, nil, fmt.Errorf("OIDC configuration required when Type='oidc'")
@@ -228,17 +259,13 @@ func newOIDCAuthMiddleware(
 		slog.Warn("no Resource defined in OIDC configuration")
 	}
 
-	oidcConfig := &auth.TokenValidatorConfig{
-		Issuer:            oidcCfg.Issuer,
-		ClientID:          oidcCfg.ClientID,
-		Audience:          oidcCfg.Audience,
-		ResourceURL:       oidcCfg.Resource,
-		JWKSURL:           oidcCfg.JWKSURL,
-		IntrospectionURL:  oidcCfg.IntrospectionURL,
-		AllowPrivateIP:    oidcCfg.ProtectedResourceAllowPrivateIP || oidcCfg.JwksAllowPrivateIP,
-		InsecureAllowHTTP: oidcCfg.InsecureAllowHTTP,
-		Scopes:            oidcCfg.Scopes,
-		CACertPath:        oidcCfg.CABundlePath,
+	if err := checkJWKSAuthTokenFile(oidcCfg.JWKSAuthTokenPath); err != nil {
+		return nil, nil, err
+	}
+
+	oidcConfig, err := oidcTokenValidatorConfig(oidcCfg, &env.OSReader{})
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Wire optional dependencies from the embedded auth server so the JWT
@@ -254,6 +281,9 @@ func newOIDCAuthMiddleware(
 	if embeddedAuthServerIssuer != "" {
 		opts = append(opts, auth.WithEmbeddedAuthServerIssuer(embeddedAuthServerIssuer))
 	}
+	if callBinding != nil {
+		opts = append(opts, callBinding.TokenValidatorOption())
+	}
 
 	// pkg/auth.GetAuthenticationMiddleware now returns middleware that creates Identity
 	authMw, authInfo, err := auth.GetAuthenticationMiddleware(ctx, oidcConfig, opts...)
@@ -265,6 +295,76 @@ func newOIDCAuthMiddleware(
 		"issuer", oidcCfg.Issuer, "client_id", oidcCfg.ClientID, "resource", oidcCfg.Resource)
 
 	return authMw, authInfo, nil
+}
+
+// oidcTokenValidatorConfig maps the incoming OIDC configuration to the token
+// validator, resolving ClientSecretEnv from the process environment. The
+// environment is read here rather than in the YAML loader or the operator so
+// both entry points share the same behavior and the secret never lands in
+// configuration.
+func oidcTokenValidatorConfig(oidcCfg *config.OIDCConfig, envReader env.Reader) (*auth.TokenValidatorConfig, error) {
+	clientSecret := ""
+	if oidcCfg.ClientSecretEnv != "" {
+		clientSecret = envReader.Getenv(oidcCfg.ClientSecretEnv)
+		if clientSecret == "" {
+			return nil, fmt.Errorf("OIDC client secret environment variable %q is not set or empty", oidcCfg.ClientSecretEnv)
+		}
+	}
+
+	return &auth.TokenValidatorConfig{
+		Issuer:                oidcCfg.Issuer,
+		ClientID:              oidcCfg.ClientID,
+		Audience:              oidcCfg.Audience,
+		RequiredSubject:       oidcCfg.RequiredSubject,
+		RequiredSubjectPrefix: oidcCfg.RequiredSubjectPrefix,
+		ResourceURL:           oidcCfg.Resource,
+		JWKSURL:               oidcCfg.JWKSURL,
+		IntrospectionURL:      oidcCfg.IntrospectionURL,
+		AllowPrivateIP:        oidcCfg.ProtectedResourceAllowPrivateIP || oidcCfg.JwksAllowPrivateIP,
+		InsecureAllowHTTP:     oidcCfg.InsecureAllowHTTP,
+		Scopes:                oidcCfg.Scopes,
+		CACertPath:            oidcCfg.CABundlePath,
+		AuthTokenFile:         oidcCfg.JWKSAuthTokenPath,
+		ClientSecret:          clientSecret,
+		TokenHeader:           oidcCfg.TokenHeader,
+	}, nil
+}
+
+// IncomingBearerChallenge returns the parameters of the WWW-Authenticate
+// challenges the incoming token validator sends: its issuer as realm, its
+// resource URL for the RFC 9728 metadata, and its scopes. Another vMCP
+// component that refuses a token with 401, such as call binding, sends them
+// too. With a proxy token header the realm and resource URL are dropped (see
+// auth.BearerChallenge.ForTokenHeader). It returns the zero value for incoming
+// auth without OIDC.
+func IncomingBearerChallenge(cfg *config.IncomingAuthConfig) auth.BearerChallenge {
+	if cfg == nil || cfg.Type != config.IncomingAuthTypeOIDC || cfg.OIDC == nil {
+		return auth.BearerChallenge{}
+	}
+	return auth.BearerChallenge{
+		Realm:       cfg.OIDC.Issuer,
+		ResourceURL: cfg.OIDC.Resource,
+		Scopes:      slices.Clone(cfg.OIDC.Scopes),
+	}.ForTokenHeader(cfg.OIDC.TokenHeader)
+}
+
+// checkJWKSAuthTokenFile fails when jwksAuthTokenPath is set but does not name
+// a readable regular file. The token validator would fail on the same file a
+// few layers down; this error names the setting and how to fix it.
+func checkJWKSAuthTokenFile(path string) error {
+	if path == "" {
+		return nil
+	}
+	const fix = "mount the token file into the vMCP pod (for a kubernetesServiceAccount MCPOIDCConfig, " +
+		"the service-account token), or unset jwksAuthTokenPath (useClusterAuth: false)"
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("incomingAuth.oidc.jwksAuthTokenPath %q is not accessible: %w; %s", path, err, fix)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("incomingAuth.oidc.jwksAuthTokenPath %q is not a regular file; %s", path, fix)
+	}
+	return nil
 }
 
 // newLocalAuthMiddleware creates local OS user authentication middleware.

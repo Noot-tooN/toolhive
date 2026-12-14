@@ -56,7 +56,7 @@ const docTemplate = `{
                         "type": "integer"
                     },
                     "maxDelegationDepth": {
-                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 10 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=10\n+optional",
+                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 16 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=16\n+optional",
                         "type": "integer"
                     }
                 },
@@ -105,6 +105,14 @@ const docTemplate = `{
                         "description": "JWKSURL is the URL to fetch the JWKS from",
                         "type": "string"
                     },
+                    "requiredSubject": {
+                        "description": "RequiredSubject, when non-empty, requires the token's \"sub\" claim to equal\nthis value exactly. Tokens with a missing or empty \"sub\" are rejected.\nIf RequiredSubjectPrefix is also set, both checks must pass.",
+                        "type": "string"
+                    },
+                    "requiredSubjectPrefix": {
+                        "description": "RequiredSubjectPrefix, when non-empty, requires the token's \"sub\" claim to\nstart with this value. Tokens with a missing or empty \"sub\" are rejected.\nIf RequiredSubject is also set, both checks must pass.",
+                        "type": "string"
+                    },
                     "resourceURL": {
                         "description": "ResourceURL is the explicit resource URL for OAuth discovery (RFC 9728)",
                         "type": "string"
@@ -141,8 +149,12 @@ const docTemplate = `{
             "authserver.DCRUpstreamConfig": {
                 "description": "DCRConfig enables RFC 7591 Dynamic Client Registration against the\nupstream authorization server. When set, the client credentials are\nobtained at runtime rather than being pre-provisioned via ClientID /\nClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.\nMutually exclusive with ClientID.",
                 "properties": {
+                    "client_name": {
+                        "description": "ClientName is the optional RFC 7591 \"client_name\" registration metadata\nsent when ToolHive registers with the upstream. When empty, ToolHive\nregisters as \"ToolHive MCP Client\". It is display-only metadata: the\nupstream shows it on its authorization screen, and it is never used as\na key. It is capped at 256 characters, matching the client_name bound\nthe authserver enforces on inbound registrations. Names with leading\nor trailing whitespace, or containing control or format characters,\nare rejected.\n\nChanging it does not rename an already-registered client: the cached\nregistration is keyed without the client name, so the new value applies\nonly the next time ToolHive registers a fresh client — for example\nafter rotating via RotationKey, or when the upstream rejects the cached\nregistration.",
+                        "type": "string"
+                    },
                     "discovery_url": {
-                        "description": "DiscoveryURL is the exact RFC 8414 / OIDC Discovery document URL to\nfetch at runtime. The resolver issues a single GET against this URL\n(no well-known-path fallback) and reads registration_endpoint,\nauthorization_endpoint, token_endpoint,\ntoken_endpoint_auth_methods_supported, and scopes_supported from the\nresponse. Per RFC 8414 §3.3, the document's \"issuer\" field must\nexactly match the upstream issuer configured on the parent\nrun-config.\n\nUse this field when the upstream publishes discovery metadata at a\npath that differs from the issuer-derived well-known paths — for\nexample a multi-tenant IdP whose metadata lives at\nhttps://idp.example.com/tenants/acme/.well-known/openid-configuration.\n\nMutually exclusive with RegistrationEndpoint.",
+                        "description": "DiscoveryURL is the exact RFC 8414 / OIDC Discovery document URL to\nfetch at runtime. The resolver issues a single GET against this URL\n(no well-known-path fallback) and reads registration_endpoint,\nauthorization_endpoint, token_endpoint,\ntoken_endpoint_auth_methods_supported, and scopes_supported from the\nresponse. Per RFC 8414 §3.3, the document's \"issuer\" field must\nexactly match the upstream issuer configured on the parent\nrun-config, except that an origin-only issuer may differ by a\ntrailing \"/\" (for example https://idp.example.com and\nhttps://idp.example.com/ are treated as equal). Scheme, host, port\nand any path must still match exactly.\n\nUse this field when the upstream publishes discovery metadata at a\npath that differs from the issuer-derived well-known paths — for\nexample a multi-tenant IdP whose metadata lives at\nhttps://idp.example.com/tenants/acme/.well-known/openid-configuration.\n\nMutually exclusive with RegistrationEndpoint.",
                         "type": "string"
                     },
                     "initial_access_token_env_var": {
@@ -154,11 +166,19 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "registration_endpoint": {
-                        "description": "RegistrationEndpoint is the RFC 7591 registration endpoint URL used\ndirectly, bypassing discovery. Because no discovery is performed,\nserver-capability fields (token_endpoint_auth_methods_supported,\nscopes_supported) are unavailable on this code path; the caller is\nexpected to also supply AuthorizationEndpoint, TokenEndpoint, and an\nexplicit Scopes list on the parent OAuth2UpstreamRunConfig. Auth\nmethod falls back to the resolver's default (client_secret_basic).\n\nMutually exclusive with DiscoveryURL.",
+                        "description": "RegistrationEndpoint is the RFC 7591 registration endpoint URL.\n\nFor an OAuth2 upstream it is used directly, bypassing discovery.\nBecause no discovery is performed, server-capability fields\n(token_endpoint_auth_methods_supported, scopes_supported) are\nunavailable on this code path; the caller is expected to also supply\nAuthorizationEndpoint, TokenEndpoint, and an explicit Scopes list on\nthe parent OAuth2UpstreamRunConfig. Auth method falls back to the\nresolver's default (client_secret_basic).\n\nFor an OIDC upstream the client registers here, while the\nauthorization and token endpoints and the advertised auth methods come\nfrom the issuer's discovery document\n({issuer_url}/.well-known/openid-configuration). This endpoint replaces\nany registration_endpoint that document names.\n\nMutually exclusive with DiscoveryURL.",
+                        "type": "string"
+                    },
+                    "registration_probe": {
+                        "description": "RegistrationProbe selects how the resolver checks a cached registration\nagainst the upstream at start. \"tokenEndpoint\" (the default) redeems a\nrandom authorization code with the cached client and reads\ninvalid_client as \"registration gone\"; it decides only for upstreams\nthat authenticate the client before validating the grant.\n\"authorizationEndpoint\" sends an authorization request for the cached\nclient without following redirects and reads a direct 400, 401 or 403\nthat carries an RFC 6749 JSON error object (error invalid_client,\nunauthorized_client or invalid_request) as \"gone\" (RFC 6749 §4.1.2.1),\nfor upstreams whose token endpoint answers invalid_grant for any\nclient_id; an HTML page or a bare gateway status is not a verdict. A\nfalse rejection re-registers at every start and, when registration also\nfails, fails startup. \"none\" skips the check: the upstream is not\ncontacted, but a registration made with another method than a configured\nTokenEndpointAuthMethod is still replaced. Otherwise the registration is\nretired only through RotationKey.",
+                        "type": "string"
+                    },
+                    "registration_probe_interval": {
+                        "description": "RegistrationProbeInterval, when set, repeats the start-time resolution\nwhile the server runs, as a Go duration of at least 1m (e.g. \"5m\"): the\ncached registration is re-read and checked with RegistrationProbe, a\nrejected one is replaced, a missing one is registered, and when the\nresult differs from the client the server holds (also when another\nreplica replaced the row) the server switches to it without a restart.\nEach check sends at most one RegistrationProbe request to the upstream\n(none with RegistrationProbe none), plus a registration request when\nthe probe rejects the client; 5m to 15m suits most upstreams. Empty\nkeeps the check at start only.",
                         "type": "string"
                     },
                     "rotation_key": {
-                        "description": "RotationKey is an optional operator-chosen label (1-64 characters from\n[A-Za-z0-9._-]) that becomes part of the cached registration's identity\nwithout being sent to the upstream. Changing it makes the next start\nregister a fresh client instead of reusing the cached one. At start the\nresolver checks the cached client at the upstream's token endpoint and\nreplaces it by itself when the upstream answers invalid_client. Use\nRotationKey when the upstream has dropped the registration and that\ncheck cannot tell (an upstream that answers a dropped public client\nlike a live one, or a private_key_jwt client), so the rejection is only\nvisible in the user's browser, or when a registration must be rotated\non request. The row written under the previous value is left in place. Upstream refresh tokens\nbound to the previous client_id stop refreshing once the client\nchanges; affected users sign in again.",
+                        "description": "RotationKey is an optional operator-chosen label (1-64 characters from\n[A-Za-z0-9._-]) that becomes part of the cached registration's identity\nwithout being sent to the upstream. Changing it makes the next start\nregister a fresh client instead of reusing the cached one. At start the\nresolver checks the cached client at the upstream (see RegistrationProbe)\nand replaces it by itself when the upstream rejects it. Use RotationKey\nwhen the upstream has dropped the registration and the configured probe\ncannot tell, so the rejection may not be visible to the resolver, or when\na registration must be rotated on request. The row written under the\nprevious value is left in place. Upstream refresh tokens bound to the\nprevious client_id stop refreshing once the client changes; affected\nusers sign in again.",
                         "type": "string"
                     },
                     "software_id": {
@@ -172,10 +192,67 @@ const docTemplate = `{
                 },
                 "type": "object"
             },
+            "authserver.DelegateClientExchangeRefreshTokens": {
+                "description": "ExchangeRefreshTokens enables refresh-token issuance through token\nexchange for this client. Presence of the block enables it; a nil block\nrefuses both grant kinds. Valid only with restricted, and requires\nSubjectTokenAudiences and offline_access or offline in scopes_supported.",
+                "properties": {
+                    "id_jag_max_lifetime": {
+                        "description": "IDJAGMaxLifetime caps the lifetime of grants that can be exchanged for\nID-JAGs. Empty refuses those grants.",
+                        "type": "string"
+                    },
+                    "refresh_token_max_lifetime": {
+                        "description": "RefreshTokenMaxLifetime caps the lifetime of grants that can be exchanged\nfor child refresh tokens. Empty refuses those grants. Setting it also needs\nid_jag_max_lifetime, because a child allows ID-JAGs and is capped by that\nvalue; validation rejects refresh_token_max_lifetime without it.",
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
+            "authserver.DelegateClientIDJAG": {
+                "description": "IDJAG lists the authorization servers this client may ask for an\nIdentity Assertion JWT Authorization Grant (ID-JAG) for. Valid only with\nrestricted, with exchange_refresh_tokens.id_jag_max_lifetime set, and with\ntoken exchange enabled.",
+                "properties": {
+                    "targets": {
+                        "description": "Targets are the authorization servers the client may ask for an ID-JAG\nfor. At least one is required.",
+                        "items": {
+                            "$ref": "#/components/schemas/authserver.DelegateClientIDJAGTarget"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    }
+                },
+                "type": "object"
+            },
+            "authserver.DelegateClientIDJAGTarget": {
+                "properties": {
+                    "client_id": {
+                        "description": "ClientID is this client's client_id at the other authorization server.",
+                        "type": "string"
+                    },
+                    "issuer": {
+                        "description": "Issuer is the issuer of the other authorization server. The client sends\nit as the request's audience, and it becomes the ID-JAG's aud exactly as\nwritten here. It must be an absolute https URL, or http on a loopback\nhost, with no query, fragment or userinfo. It must be well-formed: lower-case\nscheme and host, no default port (\":443\" for https, \":80\" for http), no dot\nsegments, empty path segments, unneeded percent-encoding or leading zeros\nin the port. One trailing slash is allowed and is kept as written. It must\nbe unique within the client, and the (issuer, client_id) pair must be\nunique across delegate clients; both comparisons ignore one trailing\nslash. It must not be this server's issuer, token endpoint or one of its\nallowed_audiences; that comparison ignores case in the scheme and host, a\ndefault port and one trailing slash.",
+                        "type": "string"
+                    },
+                    "lifetime": {
+                        "description": "Lifetime is how long each ID-JAG lives, as a Go duration string in whole\nseconds (e.g. \"60s\"). Defaults to 60s; at most 300s.",
+                        "type": "string"
+                    },
+                    "resources": {
+                        "description": "Resources are the resources behind the other authorization server, such\nas an MCP endpoint, that the client may name as the request's resource.\nAt least one is required. Each must be a valid RFC 8707 resource URI,\nlisted once.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    }
+                },
+                "type": "object"
+            },
             "authserver.DelegateClientRunConfig": {
                 "properties": {
+                    "access_token_lifespan": {
+                        "description": "AccessTokenLifespan is the lifetime of the access tokens this client\nobtains by redeeming an ID-JAG, as a Go duration string. If omitted, the\nserver's access_token_lifespan applies. When set it must be at least 2s\nand at most 24h. It is an upper bound: a token never outlives the\nassertion it was redeemed from, and a token that carries the\ndelegated-access marker is capped further. Other grants ignore it.",
+                        "type": "string"
+                    },
                     "audiences": {
-                        "description": "Audiences are the RFC 8707 resource values this client may request a\ntoken for. Required, and must be a subset of RunConfig.AllowedAudiences:\na declared client must not receive every allowed audience just because\nthis was left empty.",
+                        "description": "Audiences are output only: the upper bound on the audiences of the\naccess tokens this client can obtain through any grant. They must be a\nsubset of RunConfig.AllowedAudiences: a declared client must not receive\nevery allowed audience just because this was left empty. Required, unless\ntoken_exchange.exchange_refresh_tokens is set and token exchange is the\nclient's only grant (grant_types omitted, or just the token-exchange\ngrant), in which case it may be empty.",
                         "items": {
                             "type": "string"
                         },
@@ -187,12 +264,32 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "client_secret_env_var": {
-                        "description": "ClientSecretEnvVar is the name of an environment variable containing\nthe client secret. One of ClientSecretFile or ClientSecretEnvVar is\nrequired.",
+                        "description": "ClientSecretEnvVar is the name of an environment variable containing\nthe client secret. Unless the client uses private_key_jwt, one of\nClientSecretFile or ClientSecretEnvVar is required.",
                         "type": "string"
                     },
                     "client_secret_file": {
-                        "description": "ClientSecretFile is the path to a file containing the client secret.\nIf both this and ClientSecretEnvVar are set, the file takes precedence.",
+                        "description": "ClientSecretFile is the path to a file containing the client secret.\nIf both this and ClientSecretEnvVar are set, the file takes precedence.\nForbidden with private_key_jwt.",
                         "type": "string"
+                    },
+                    "grant_types": {
+                        "description": "GrantTypes are the grants this client may use. If omitted or empty, the\nclient is stored with [urn:ietf:params:oauth:grant-type:token-exchange]\nand its ID-JAG redemption (a JWT-bearer assertion of typ\noauth-id-jag+jwt) is not gated, for backward compatibility. When set, the\nlist is complete: it must include token exchange, and it must include the\njwt-bearer grant to keep ID-JAG redemption. Allowed values are\nauthorization_code, refresh_token, the token-exchange grant and the\njwt-bearer grant.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
+                    "jwks_file": {
+                        "description": "JWKSFile is the path to a file containing the client's public JWKS.\nRequired for private_key_jwt and forbidden otherwise. The keys must be\npublic signing keys.",
+                        "type": "string"
+                    },
+                    "redirect_uris": {
+                        "description": "RedirectURIs are the registered redirect URIs. Required with the\nauthorization_code grant and forbidden without it.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
                     },
                     "scopes": {
                         "description": "Scopes are the OAuth scopes this client may request. Required, and\nmust be a subset of RunConfig.ScopesSupported: a declared client must\nnot receive every supported scope just because this was left empty.",
@@ -201,8 +298,54 @@ const docTemplate = `{
                         },
                         "type": "array",
                         "uniqueItems": false
+                    },
+                    "token_endpoint_auth_method": {
+                        "description": "TokenEndpointAuthMethod pins how the client authenticates at the token\nendpoint: client_secret_basic, client_secret_post or private_key_jwt.\nIf omitted, the client authenticates with its secret by either HTTP\nBasic or form body.",
+                        "type": "string"
+                    },
+                    "token_endpoint_auth_signing_alg": {
+                        "description": "TokenEndpointAuthSigningAlg is the private_key_jwt signing algorithm.\nIf omitted, it is derived from the keys: each key's alg, or ES256, ES384\nor ES512 from an EC key's curve. RSA keys without alg use RS256. Keys\nthat disagree must set it.",
+                        "type": "string"
+                    },
+                    "token_exchange": {
+                        "$ref": "#/components/schemas/authserver.DelegateClientTokenExchange"
                     }
                 },
+                "type": "object"
+            },
+            "authserver.DelegateClientTokenExchange": {
+                "description": "TokenExchange is the client's token-exchange policy. Its\nSelfIssuedSubjectTokens field selects which self-issued subject tokens\nthe client may exchange and is required whenever the block is present.\nThe block may be omitted only by a secret-authenticated client whose\nGrantTypes is omitted or empty; such a client keeps the legacy rule (any)\nand may exchange any self-issued token. A client that sets GrantTypes or\nuses private_key_jwt must declare the block.",
+                "properties": {
+                    "allowed_source_clients": {
+                        "description": "AllowedSourceClients are client_id values, as they appear in the subject\ntoken's client_id claim, whose self-issued tokens this client may\nexchange in addition to its own. They must be user-facing clients that\nregister at runtime (DCR or CIMD), so startup cannot check that they\nexist. A configured delegate client cannot be listed: its tokens carry\nits own client_id, so listing it would trust everything it accepts.\nValid only with restricted. On plain token exchange, empty means the\nclient's own tokens only. The exchange-grant path (exchange_refresh_tokens)\naccepts only the listed source clients, never the client's own tokens, so\nthe list must be non-empty there.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
+                    "exchange_refresh_tokens": {
+                        "$ref": "#/components/schemas/authserver.DelegateClientExchangeRefreshTokens"
+                    },
+                    "id_jag": {
+                        "$ref": "#/components/schemas/authserver.DelegateClientIDJAG"
+                    },
+                    "self_issued_subject_tokens": {
+                        "description": "SelfIssuedSubjectTokens is any or restricted, and is required. With\nrestricted, a self-issued subject token must carry the client's own\nclient_id or one of AllowedSourceClients, and a may_act claim naming\nthis client does not lift that restriction. With any, the client may\nexchange any self-issued token.",
+                        "type": "string"
+                    },
+                    "subject_token_audiences": {
+                        "description": "SubjectTokenAudiences are the audiences a self-issued subject token must\ncarry, matched exactly: the token must contain at least one of them. The\ncheck applies on every exchange path, including the client's own tokens.\nListing a value grants nothing: the client can receive that audience only\nif its audiences also cover it, and startup refuses that while\nexchange_refresh_tokens is set. Each entry must be one of the server's\nallowed_audiences. Valid only with restricted, and required with\nexchange_refresh_tokens. An empty list is the same as an omitted one:\nno requirement.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    }
+                },
+                "required": [
+                    "self_issued_subject_tokens"
+                ],
                 "type": "object"
             },
             "authserver.IdentityFromTokenRunConfig": {
@@ -258,6 +401,14 @@ const docTemplate = `{
             },
             "authserver.JWTBearerIssuerPolicyRunConfig": {
                 "properties": {
+                    "accepted_assertion_types": {
+                        "description": "AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes\nfor the canonical config path; unset accepts both jwt_bearer and id_jag,\nand wag only when listed.",
+                        "items": {
+                            "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerAssertionType"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
                     "accepted_audiences": {
                         "items": {
                             "type": "string"
@@ -271,12 +422,18 @@ const docTemplate = `{
                     "max_assertion_age": {
                         "type": "string"
                     },
+                    "single_tenant_issuer": {
+                        "type": "boolean"
+                    },
                     "subject_bindings": {
                         "items": {
                             "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding"
                         },
                         "type": "array",
                         "uniqueItems": false
+                    },
+                    "tenant_claim": {
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch"
                     }
                 },
                 "type": "object"
@@ -329,15 +486,19 @@ const docTemplate = `{
                         "$ref": "#/components/schemas/authserver.IdentityFromTokenRunConfig"
                     },
                     "insecure_allow_http": {
-                        "description": "InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs\nfor this upstream. Only for in-cluster development environments (e.g. an\nOAuth2 provider served over HTTP in a kind cluster) where TLS is not\navailable. Never set this in production.",
+                        "description": "InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo\nendpoint URLs, and a plain-HTTP issuer, for this upstream. Only for\nin-cluster development environments (e.g. an OAuth2 provider served over\nHTTP in a kind cluster) where TLS is not available. Never set this in\nproduction.",
                         "type": "boolean"
+                    },
+                    "issuer": {
+                        "description": "Issuer is the issuer identifier the upstream puts in the iss parameter\nof its authorization responses (RFC 9207). Optional. It must be exactly\nthe value the upstream sends in iss, so no trailing slash unless the\nupstream sends one, and it must not have a query or fragment. There are\ntwo cases:\n  - Set it only for an upstream that sends iss in every authorization\n    response (GitHub, for one, does not): with two or more upstreams, a\n    response without iss is then refused. With it, the upstream can\n    share a callback route with other upstreams, because iss tells its\n    responses apart (see RedirectURI).\n  - An upstream that is a second client at the authorization server of\n    an OIDC upstream (Google sign-in plus an OAuth 2.0 upstream for\n    Google Drive) does not need it when both use the same token\n    endpoint: its responses, which carry the OIDC upstream's issuer, are\n    accepted because the code goes back to the server that issued it.\n    With a different token endpoint, set it, or those responses are\n    refused as the other upstream's.\n\nUpstreams with the same issuer are not told apart: a code is bound to\nthe client it was issued to.",
+                        "type": "string"
                     },
                     "omit_scope_on_refresh": {
                         "description": "OmitScopeOnRefresh stops the ` + "`" + `scope` + "`" + ` parameter from being sent on\nrefresh_token grant requests. Scopes are still sent on the authorization\nrequest. Useful for providers that reject ` + "`" + `scope` + "`" + ` on refresh, such as\nSalesforce. See upstream.CommonOAuthConfig.",
                         "type": "boolean"
                     },
                     "redirect_uri": {
-                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): /oauth/callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
+                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. A path ending in ` + "`" + `/oauth/callback/{segment}` + "`" + ` points at that\nper-upstream callback route and any other path at ` + "`" + `/oauth/callback` + "`" + `.\nWith two or more upstreams, the route a response arrives on and its iss\nare how the callback tells which upstream answered. Give each upstream\nwhose identity provider does not send iss (an OAuth 2.0 upstream without\nissuer, such as GitHub) its own route, ` + "`" + `{base}/oauth/callback/{name}` + "`" + `:\nupstreams that share a route and send no iss cannot be told apart, and\nthe server logs a warning at startup naming each such upstream and the\nURI to register. A later release will refuse those layouts and default\nevery upstream after the first to its own route. Separate routes assume\neach identity provider accepts only the exact redirect URI registered\nwith it: one that also accepts URIs that start with it, or paths below\nit (as GitHub does), can be made to answer on another upstream's route,\nwhich the callback can refuse only when that route's upstream promises\niss. With two or more upstreams, validation rejects a per-upstream route\nfollowed by a slash, which is not served. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): the callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
                         "type": "string"
                     },
                     "scopes": {
@@ -353,7 +514,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "token_endpoint_auth_method": {
-                        "description": "TokenEndpointAuthMethod selects how the client authenticates at the OAuth token\nendpoint. When empty, credentials are sent in the request body (the historical\nclient_secret_post-shaped default). Set this to client_secret_basic explicitly\nfor providers that require HTTP Basic auth. Public clients without a secret use\nthe \"none\" method.",
+                        "description": "TokenEndpointAuthMethod selects how the client authenticates at the OAuth token\nendpoint. When empty, credentials are sent in the request body (the historical\nclient_secret_post-shaped default). Set this to client_secret_basic explicitly\nfor providers that require HTTP Basic auth. Public clients without a secret use\nthe \"none\" method.\nWith DCRConfig, it is the method the client registers with, in place of the one\nToolHive picks from the upstream's advertised methods (client_secret_basic, then\nclient_secret_post, then none). Set it for an upstream whose token endpoint does\nnot accept the method ToolHive picks. A cached registration made with another\nmethod is replaced with a new one at the next start.",
                         "type": "string"
                     },
                     "token_response_mapping": {
@@ -418,7 +579,7 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "redirect_uri": {
-                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): /oauth/callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
+                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. A path ending in ` + "`" + `/oauth/callback/{segment}` + "`" + ` points at that\nper-upstream callback route and any other path at ` + "`" + `/oauth/callback` + "`" + `.\nWith two or more upstreams, the route a response arrives on and its iss\nare how the callback tells which upstream answered. Give each upstream\nwhose identity provider does not send iss (an OAuth 2.0 upstream without\nissuer, such as GitHub) its own route, ` + "`" + `{base}/oauth/callback/{name}` + "`" + `:\nupstreams that share a route and send no iss cannot be told apart, and\nthe server logs a warning at startup naming each such upstream and the\nURI to register. A later release will refuse those layouts and default\nevery upstream after the first to its own route. Separate routes assume\neach identity provider accepts only the exact redirect URI registered\nwith it: one that also accepts URIs that start with it, or paths below\nit (as GitHub does), can be made to answer on another upstream's route,\nwhich the callback can refuse only when that route's upstream promises\niss. With two or more upstreams, validation rejects a per-upstream route\nfollowed by a slash, which is not served. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): the callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
                         "type": "string"
                     },
                     "scopes": {
@@ -504,7 +665,7 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "disable_upstream_token_injection": {
-                        "description": "DisableUpstreamTokenInjection prevents the upstream swap middleware from being added.\nWhen true, the embedded auth server handles OAuth flows for clients, but instead of\ninjecting upstream IdP tokens the proxy strips the client's credential headers\n(Authorization, Cookie, Proxy-Authorization) after the JWT is validated — the\nbackend receives an unauthenticated request. Incompatible with token exchange\nand AWS STS, which would re-add credentials after the strip.",
+                        "description": "DisableUpstreamTokenInjection prevents the upstream swap middleware from being added.\nWhen true, the embedded auth server handles OAuth flows for clients, but instead of\ninjecting upstream IdP tokens the proxy strips the client's credential headers\n(Authorization, Cookie, Proxy-Authorization) after the JWT is validated — the\nbackend receives an unauthenticated request. Incompatible with token exchange,\nAWS STS and OBO, which would re-add credentials after the strip.",
                         "type": "boolean"
                     },
                     "force_confidential_redirect_uris": {
@@ -527,7 +688,7 @@ const docTemplate = `{
                         "$ref": "#/components/schemas/authserver.InboundGrantsRunConfig"
                     },
                     "insecure_allow_confidential_over_loopback_http": {
-                        "description": "InsecureAllowConfidentialOverLoopbackHTTP opts in to confidential clients\nwhen Issuer is a plain-HTTP loopback URL. Without this flag, that\ncombination is rejected: a loopback http:// issuer is normally fine for\nlocal development (the traffic never leaves the machine), but client\nsecrets would otherwise travel over cleartext. Defaults to false. Has no\neffect when there are no confidential clients or Issuer is https.\n\nApplies identically to delegate clients and DCR-registered clients. The\nKubernetes CRD requires the explicit opt-in for a delegate client with an\nHTTP issuer; the shared transport validator enforces that its host is\nloopback — see EmbeddedAuthServerConfig's doc comment.\n\nprivate_key_jwt registration has no equivalent flag or transport\nrestriction: unlike confidential registration, it never returns a\nclient_secret (or any other secret) in the DCR response, so there is\nnothing here for cleartext HTTP to expose.",
+                        "description": "InsecureAllowConfidentialOverLoopbackHTTP opts in to confidential clients\nwhen Issuer is a plain-HTTP loopback URL. Without this flag, that\ncombination is rejected: a loopback http:// issuer is normally fine for\nlocal development (the traffic never leaves the machine), but client\nsecrets would otherwise travel over cleartext. Defaults to false. Has no\neffect when there are no confidential clients or Issuer is https.\n\nApplies identically to every delegate client (including private_key_jwt\ndelegates) and DCR-registered confidential clients. The Kubernetes CRD\nrequires the explicit opt-in for a delegate client with an HTTP issuer;\nthe shared transport validator enforces that its host is loopback — see\nEmbeddedAuthServerConfig's doc comment.\n\nDCR private_key_jwt registration has no equivalent flag or transport\nrestriction: unlike confidential registration, it never returns a\nclient_secret (or any other secret) in the DCR response, so there is\nnothing here for cleartext HTTP to expose.",
                         "type": "boolean"
                     },
                     "insecure_allow_http": {
@@ -585,7 +746,7 @@ const docTemplate = `{
                         "$ref": "#/components/schemas/upstreamfilter.GroupBasedFilterConfig"
                     },
                     "upstreams": {
-                        "description": "Upstreams configures connections to upstream Identity Providers for\ninteractive authorization. It may be empty only when DelegateClients or a\nTrustedIssuer with JWTBearerGrant enables token-only operation.\nMultiple upstreams are supported for sequential authorization chains.",
+                        "description": "Upstreams configures connections to upstream Identity Providers for\ninteractive authorization. It may be empty only when token-only operation\nis enabled by DelegateClients (also under InboundGrants.TokenExchange),\nInboundGrants.SPIFFEClientAuth, or a TrustedIssuer with JWTBearerGrant\n(also under InboundGrants.JWTBearer).\nMultiple upstreams are supported for sequential authorization chains.",
                         "items": {
                             "$ref": "#/components/schemas/authserver.UpstreamRunConfig"
                         },
@@ -608,7 +769,7 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.SPIFFEBundleSourceRunConfig": {
-                "description": "BundleSource declares exactly one trust-bundle source and is validated for\nshape here. The standalone file loader exists, but source initialization\nis not wired into SPIFFE authentication.",
+                "description": "BundleSource declares exactly one trust-bundle source and is validated for\nshape here. Only the file source is loaded in this build; bundle_endpoint\nand workload_api are rejected by Validate.",
                 "properties": {
                     "endpoint": {
                         "$ref": "#/components/schemas/authserver.SPIFFEBundleEndpointSourceRunConfig"
@@ -628,7 +789,7 @@ const docTemplate = `{
             "authserver.SPIFFEClientAuthRunConfig": {
                 "properties": {
                     "audiences": {
-                        "description": "Audiences are RFC 8693 token audiences this association may request.\nThis is an independent request dimension from Resources: it is not\nbounded by allowed_audiences (which is an RFC 8707 resource-URI list)\nand may contain non-URI logical audience identifiers.",
+                        "description": "Audiences is deprecated and ignored; use Resources. It stays in the\nschema because v0.65.0 required it, and a warning is logged at startup\nwhen it is set.",
                         "items": {
                             "type": "string"
                         },
@@ -659,7 +820,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "resources": {
-                        "description": "Resources are RFC 8707 resource indicators this association may\nrequest. Must be a subset of the server's allowed_audiences allowlist\n(RunConfig.AllowedAudiences) — the same RFC 8707 resource-URI list\nDelegateClientRunConfig.Audiences is validated against. Distinct from\nAudiences: a resource permission does not imply the same value is also\na permitted token audience, or vice versa.",
+                        "description": "Resources are RFC 8707 resource indicators this association may\nrequest. At least one is required for every association: both\nclient_credentials and token exchange take exactly one resource per\nrequest and grant it as the token audience. Must be a subset of the\nserver's allowed_audiences allowlist (RunConfig.AllowedAudiences) — the\nsame RFC 8707 resource-URI list DelegateClientRunConfig.Audiences is\nvalidated against.",
                         "items": {
                             "type": "string"
                         },
@@ -776,6 +937,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "actor_matcher": {
+                        "description": "ActorMatcher is a CEL expression over the subject token's verified\nclaims map (bound as \"claims\") that authorizes a class of external\nactors alongside allowed_actors. An expression that does not compile,\nor falls outside the shape rules described in\ndocs/arch/17-token-exchange-delegation.md (macros range only over\nclaims fields, no empty [] or {} literals, nesting at most 24 levels\ndeep), fails validation.",
                         "type": "string"
                     },
                     "allow_may_act": {
@@ -826,19 +988,19 @@ const docTemplate = `{
                 "description": "TokenResponseMapping configures custom field extraction from non-standard token responses.\nWhen set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using\nthe configured dot-notation paths.",
                 "properties": {
                     "access_token_path": {
-                        "description": "AccessTokenPath is the dot-notation path to the access token (required).",
+                        "description": "AccessTokenPath is the dot-notation path to the access token (required).\nSign-in fails when the authorization code response has nothing at this path;\na refresh response without it is read from its top-level access_token and\nrefresh_token.",
                         "type": "string"
                     },
                     "expires_in_path": {
-                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to \"expires_in\".",
+                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to\n\"expires_in\" next to the access token. When nothing is at the path, the\ntop-level expires_in is used.",
                         "type": "string"
                     },
                     "refresh_token_path": {
-                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to \"refresh_token\".",
+                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to\n\"refresh_token\" next to the access token. When the access token is found\nat its path, a refresh token missing at this path is left unset rather\nthan taken from the top level of the response.",
                         "type": "string"
                     },
                     "scope_path": {
-                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\".",
+                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\" next\nto the access token (for \"authed_user.access_token\", \"authed_user.scope\").\nWhen nothing is at the path, the top-level scope is used.",
                         "type": "string"
                     }
                 },
@@ -846,6 +1008,10 @@ const docTemplate = `{
             },
             "authserver.UpstreamRunConfig": {
                 "properties": {
+                    "display_name": {
+                        "description": "DisplayName is an optional human-readable label for this upstream, shown to\nend users on the consent page in place of Name. It is display-only: never\ncompared, stored, or used to route. It is sanitized at render time and never\nrejected by validation. It is shown as trusted text, so it must come from\noperator-controlled configuration only.",
+                        "type": "string"
+                    },
                     "name": {
                         "description": "Name uniquely identifies this upstream.\nUsed for routing decisions and session binding in multi-upstream scenarios.\nIf empty when only one upstream is configured, defaults to \"default\".",
                         "type": "string"
@@ -855,6 +1021,10 @@ const docTemplate = `{
                     },
                     "oidc_config": {
                         "$ref": "#/components/schemas/authserver.OIDCUpstreamRunConfig"
+                    },
+                    "required": {
+                        "description": "Required controls whether this upstream must be reachable at startup.\nUnset or true keeps the fail-fast behavior. False lets an \"oidc\" upstream\nother than the first start unavailable while its discovery is retried in\nthe background; see \"Optional Upstreams at Startup\" in\ndocs/arch/10-virtual-mcp-architecture.md.",
+                        "type": "boolean"
                     },
                     "type": {
                         "description": "Type specifies the provider type: \"oidc\" or \"oauth2\".",
@@ -1053,7 +1223,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "matcher": {
-                        "description": "Matcher is a CEL expression for complex matching against JWT claims.\nThe expression has access to a \"claims\" variable containing all JWT claims.\nExamples:\n  - \"admins\" in claims[\"groups\"]\n  - claims[\"sub\"] == \"user123\" \u0026\u0026 !(\"act\" in claims)\nMutually exclusive with Claim.",
+                        "description": "Matcher is a CEL expression for complex matching against JWT claims.\nThe expression has access to a \"claims\" variable containing all JWT claims.\nExamples:\n  - \"admins\" in claims[\"groups\"]\n  - claims[\"sub\"] == \"user123\" \u0026\u0026 !(\"act\" in claims)\nAn expression outside the shape rules described in\ndocs/arch/17-token-exchange-delegation.md (macros range only over\nclaims fields, no empty [] or {} literals, nesting at most 24 levels\ndeep) is rejected when the role mapper is built.\nMutually exclusive with Claim.",
                         "type": "string"
                     },
                     "priority": {
@@ -1085,9 +1255,45 @@ const docTemplate = `{
                 },
                 "type": "object"
             },
+            "github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerAssertionType": {
+                "enum": [
+                    "jwt_bearer",
+                    "id_jag",
+                    "wag"
+                ],
+                "type": "string",
+                "x-enum-varnames": [
+                    "JWTBearerAssertionTypeJWTBearer",
+                    "JWTBearerAssertionTypeIDJAG",
+                    "JWTBearerAssertionTypeWAG"
+                ]
+            },
+            "github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch": {
+                "description": "TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields\nof the same names for the canonical config path.",
+                "properties": {
+                    "name": {
+                        "type": "string"
+                    },
+                    "value": {
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
             "github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding": {
                 "properties": {
                     "allowed_resources": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
+                    "claim": {
+                        "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
                         "items": {
                             "type": "string"
                         },
@@ -1657,6 +1863,14 @@ const docTemplate = `{
                         "type": "array",
                         "uniqueItems": false
                     },
+                    "findings": {
+                        "description": "Findings lists every error and warning with its rule ID and location.\nEach Errors or Warnings entry corresponds to exactly one finding.",
+                        "items": {
+                            "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.Finding"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
                     "valid": {
                         "description": "Valid indicates whether the skill definition is valid.",
                         "type": "boolean"
@@ -1717,7 +1931,7 @@ const docTemplate = `{
             "github_com_stacklok_toolhive_pkg_runner.RunConfig": {
                 "properties": {
                     "additional_middleware_configs": {
-                        "description": "AdditionalMiddlewareConfigs carries pre-built middleware configs injected by\nexternal-auth handlers (reached via *[]RunConfigBuilderOption) rather than\nderived from typed RunConfig fields. PopulateMiddlewareConfigs splices these\ninto the chain in the backend-egress group — after auth and before recovery —\ninstead of discarding them. Upstream carries these configs verbatim and never\ninspects their parameters; the middleware type identity (e.g. an enterprise\nauth type) is supplied by the caller via types.MiddlewareConfig.Type.\n\nEach entry's Type is expected to be a NEW egress middleware type (e.g. OBO),\nnot one already produced from a typed RunConfig field (auth, authz, audit,\ntokenExchange, awssts, …). Dispatch in the proxyrunner is purely by Type\nstring, so an injected Type that shadows a typed-field type would add a\nsecond instance of that middleware to the chain; the seam does not validate\nagainst this.",
+                        "description": "AdditionalMiddlewareConfigs carries pre-built middleware configs injected by\nexternal-auth handlers (reached via *[]RunConfigBuilderOption) rather than\nderived from typed RunConfig fields. PopulateMiddlewareConfigs splices these\ninto the chain in the backend-egress group — after auth and before recovery —\ninstead of discarding them. The RunConfig carries these configs verbatim and\nnever inspects their parameters; the middleware type identity (e.g. \"obo\")\nis supplied by the caller via types.MiddlewareConfig.Type.\n\nEach entry's Type is expected to be a NEW egress middleware type (e.g. OBO),\nnot one already produced from a typed RunConfig field (auth, authz, audit,\ntokenExchange, awssts, …). Dispatch in the proxyrunner is purely by Type\nstring, so an injected Type that shadows a typed-field type would add a\nsecond instance of that middleware to the chain; the seam does not validate\nagainst this.",
                         "items": {
                             "$ref": "#/components/schemas/types.MiddlewareConfig"
                         },
@@ -1725,7 +1939,7 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "allow_docker_gateway": {
-                        "description": "AllowDockerGateway permits outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when InsecureAllowAll is set.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nGateway access is port-independent: it ignores the permission profile's\nallowed ports, so once enabled the gateway is reachable on any port.",
+                        "description": "AllowDockerGateway permits outbound connections to Docker or Podman gateway\naddresses (all daemon bridge gateways, host.docker.internal,\ngateway.docker.internal, and host.containers.internal), and stops refusing\nthe host's own interface addresses, which the permission profile then\ndecides about. These are blocked by default in the egress proxy even when\nInsecureAllowAll is set.\nOnly applicable to Docker and Podman deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nGateway access is port-independent: it ignores the permission profile's\nallowed ports, so once enabled the gateway is reachable on any port.\nIt also lets a profile that allows any host, and hosts matched by a\nwildcard allow_host entry, reach other containers on the runtime's bridge\nnetworks; loopback, link-local and cloud metadata addresses stay refused.",
                         "type": "boolean"
                     },
                     "allowed_origins": {
@@ -1816,6 +2030,9 @@ const docTemplate = `{
                         "description": "Image is the Docker image to run",
                         "type": "string"
                     },
+                    "instructions": {
+                        "$ref": "#/components/schemas/instructions.Config"
+                    },
                     "isolate_network": {
                         "description": "IsolateNetwork indicates whether to isolate the network for the container",
                         "type": "boolean"
@@ -1894,6 +2111,10 @@ const docTemplate = `{
                     "rate_limit_namespace": {
                         "description": "RateLimitNamespace is the Kubernetes namespace for Redis key derivation.",
                         "type": "string"
+                    },
+                    "read_only_rootfs": {
+                        "description": "ReadOnlyRootfs mounts the MCP server container's root filesystem as read-only.\n/tmp, /var/tmp and /run get a small noexec tmpfs unless a volume targets them.\nOpt-in: servers that write anywhere else outside their mounted volumes will fail.\nOnly applicable to Docker/Podman deployments.",
+                        "type": "boolean"
                     },
                     "registry_api_url": {
                         "description": "RegistryAPIURL is the registry API URL that served this server's metadata.\nEmpty when the server was not discovered via registry lookup.",
@@ -2039,7 +2260,7 @@ const docTemplate = `{
                         "type": "integer"
                     },
                     "key_prefix": {
-                        "description": "KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.",
+                        "description": "KeyPrefix is the Redis key prefix of this workload's MCP session records,\nused as-is. Workloads that set the same prefix share sessions. When empty,\nthe proxy runner uses \"thv:proxy:session:{workload:\u003cnamespace\u003e:\u003cname\u003e}:\",\nwhere namespace is the pod's namespace in Kubernetes and empty elsewhere,\nand fails to start if the name is empty or contains ':', '{' or '}', or,\nin Kubernetes, the pod namespace cannot be read. The operator always sets\na prefix scoped to the MCPServer or MCPRemoteProxy.",
                         "type": "string"
                     },
                     "tls": {
@@ -2114,6 +2335,30 @@ const docTemplate = `{
                     "FailureReasonUnsignedRejected",
                     "FailureReasonUnknown"
                 ]
+            },
+            "github_com_stacklok_toolhive_pkg_skills.Finding": {
+                "properties": {
+                    "file": {
+                        "description": "File is the slash-separated path of the affected file, relative to the\nvalidated directory.",
+                        "type": "string"
+                    },
+                    "line": {
+                        "description": "Line is the 1-based line in File, or 0 when unknown.",
+                        "type": "integer"
+                    },
+                    "message": {
+                        "description": "Message describes the problem.",
+                        "type": "string"
+                    },
+                    "rule": {
+                        "description": "Rule is the stable ID of the check that produced the finding.",
+                        "type": "string"
+                    },
+                    "severity": {
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.Severity"
+                    }
+                },
+                "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_skills.InstallStatus": {
                 "description": "Status is the current installation status.",
@@ -2257,6 +2502,18 @@ const docTemplate = `{
                 "x-enum-varnames": [
                     "ScopeUser",
                     "ScopeProject"
+                ]
+            },
+            "github_com_stacklok_toolhive_pkg_skills.Severity": {
+                "description": "Severity is \"error\" or \"warning\".",
+                "enum": [
+                    "error",
+                    "warning"
+                ],
+                "type": "string",
+                "x-enum-varnames": [
+                    "SeverityError",
+                    "SeverityWarning"
                 ]
             },
             "github_com_stacklok_toolhive_pkg_skills.SkillContent": {
@@ -2522,6 +2779,14 @@ const docTemplate = `{
                         "type": "array",
                         "uniqueItems": false
                     },
+                    "findings": {
+                        "description": "Findings lists every error and warning with its rule ID and location.\nEach Errors or Warnings entry corresponds to exactly one finding.",
+                        "items": {
+                            "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.Finding"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
                     "valid": {
                         "description": "Valid indicates whether the skill definition is valid.",
                         "type": "boolean"
@@ -2732,6 +2997,20 @@ const docTemplate = `{
                     "printOverlays": {
                         "description": "Whether to print resolved overlay paths for debugging",
                         "type": "boolean"
+                    }
+                },
+                "type": "object"
+            },
+            "instructions.Config": {
+                "description": "Instructions sets the instructions clients receive in the server's\ninitialize and server/discover results.",
+                "properties": {
+                    "mode": {
+                        "description": "Mode says how value combines with the instructions the server returns.\nreplace returns value alone. append returns the server's instructions,\na blank line, and value. prepend returns value, a blank line, and the\nserver's instructions. When the server returns no instructions, every\nmode returns value alone.\n+kubebuilder:validation:Enum=replace;append;prepend\n+kubebuilder:default=append\n+optional",
+                        "type": "string"
+                    },
+                    "value": {
+                        "description": "Value is the text that mode combines with the server's instructions.\nLeading and trailing ASCII white space (tab, LF, FF, CR, space) is\ndropped, and a value that is only such white space is rejected.\n+kubebuilder:validation:Required\n+kubebuilder:validation:MinLength=1\n+kubebuilder:validation:MaxLength=65536\n+kubebuilder:validation:Pattern=` + "`" + `\\S` + "`" + `",
+                        "type": "string"
                     }
                 },
                 "type": "object"
@@ -3217,12 +3496,16 @@ const docTemplate = `{
             "pkg_api_v1.buildPluginRequest": {
                 "description": "Request to build a plugin from a local directory",
                 "properties": {
+                    "force": {
+                        "description": "Force overwrites an existing local tag even if it points to a different plugin or non-local artifact",
+                        "type": "boolean"
+                    },
                     "path": {
                         "description": "Path to the plugin definition directory",
                         "type": "string"
                     },
                     "tag": {
-                        "description": "OCI tag for the built artifact",
+                        "description": "Tag or OCI reference for the built artifact (bare tags are scoped to \u003cname\u003e:\u003ctag\u003e)",
                         "type": "string"
                     }
                 },
@@ -3231,12 +3514,16 @@ const docTemplate = `{
             "pkg_api_v1.buildSkillRequest": {
                 "description": "Request to build a skill from a local directory",
                 "properties": {
+                    "force": {
+                        "description": "Force overwrites an existing local tag even if it points to a different skill or non-local artifact",
+                        "type": "boolean"
+                    },
                     "path": {
                         "description": "Path to the skill definition directory",
                         "type": "string"
                     },
                     "tag": {
-                        "description": "OCI tag for the built artifact",
+                        "description": "Tag or OCI reference for the built artifact (bare tags are scoped to \u003cname\u003e:\u003ctag\u003e)",
                         "type": "string"
                     }
                 },
@@ -3346,7 +3633,7 @@ const docTemplate = `{
                 "description": "Request to create a new workload",
                 "properties": {
                     "allow_docker_gateway": {
-                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.",
+                        "description": "Whether to permit outbound connections to Docker or Podman gateway addresses\n(all daemon bridge gateways, host.docker.internal, gateway.docker.internal,\nand host.containers.internal), and to stop refusing the host's own interface\naddresses, which the permission profile then decides about. These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker and Podman deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nAlso lets a profile that allows any host, and hosts matched by a wildcard\nallow_host entry, reach other containers on the runtime's bridge networks.",
                         "type": "boolean"
                     },
                     "authz_config": {
@@ -3423,6 +3710,10 @@ const docTemplate = `{
                         "description": "Maximum time to read a complete MCP proxy request, expressed as a Go duration string.\nEmpty or zero uses the default timeout of 30 seconds.",
                         "example": "30s",
                         "type": "string"
+                    },
+                    "read_only_rootfs": {
+                        "description": "Whether to mount the container's root filesystem as read-only.\nOnly applicable to Docker/Podman deployments.",
+                        "type": "boolean"
                     },
                     "registry": {
                         "description": "Registry is the optional registry name to resolve the server from (e.g. \"default\").",
@@ -3713,7 +4004,7 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "force": {
-                        "description": "Force allows overwriting unmanaged skill directories",
+                        "description": "Force allows overwriting unmanaged skill directories and replacing a\nskill installed from a different source",
                         "type": "boolean"
                     },
                     "group": {
@@ -4279,7 +4570,7 @@ const docTemplate = `{
                 "description": "Request to update an existing workload (name cannot be changed)",
                 "properties": {
                     "allow_docker_gateway": {
-                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.",
+                        "description": "Whether to permit outbound connections to Docker or Podman gateway addresses\n(all daemon bridge gateways, host.docker.internal, gateway.docker.internal,\nand host.containers.internal), and to stop refusing the host's own interface\naddresses, which the permission profile then decides about. These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker and Podman deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nAlso lets a profile that allows any host, and hosts matched by a wildcard\nallow_host entry, reach other containers on the runtime's bridge networks.",
                         "type": "boolean"
                     },
                     "authz_config": {
@@ -4352,6 +4643,10 @@ const docTemplate = `{
                         "description": "Maximum time to read a complete MCP proxy request, expressed as a Go duration string.\nEmpty or zero uses the default timeout of 30 seconds.",
                         "example": "30s",
                         "type": "string"
+                    },
+                    "read_only_rootfs": {
+                        "description": "Whether to mount the container's root filesystem as read-only.\nOnly applicable to Docker/Podman deployments.",
+                        "type": "boolean"
                     },
                     "runtime_config": {
                         "$ref": "#/components/schemas/templates.RuntimeConfig"
@@ -5694,11 +5989,36 @@ const docTemplate = `{
                 },
                 "type": "object"
             },
+            "tokenexchange.JWTBearerClaimMatch": {
+                "description": "TenantClaim names this server's tenant at a shared agent platform. A WAG\nmust carry it as a JSON string exactly equal to Value (case-sensitive, no\ntrimming; arrays and non-strings never match) before any binding is\nevaluated. Only for accepted_assertion_types of exactly [wag]. A policy\nthat lists wag sets exactly one of TenantClaim and SingleTenantIssuer.",
+                "properties": {
+                    "name": {
+                        "type": "string"
+                    },
+                    "value": {
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
             "tokenexchange.JWTBearerGrantPolicy": {
                 "description": "JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.\nIt accepts assertions from this issuer without client authentication and\nlimits their maximum age, subjects, and RFC 8707 resources. It is\nindependent from RFC 8693 delegation policy.\n\nThis legacy field is deprecated; configure RFC 7523 policy under\ninbound_grants.jwt_bearer.issuer_policies.",
                 "properties": {
+                    "accepted_assertion_types": {
+                        "description": "AcceptedAssertionTypes selects which assertion form(s) this issuer's\njwt-bearer grant accepts. nil/empty accepts both jwt_bearer and id_jag\n(the behavior before this field existed). Set {id_jag} to restrict an IdP\nissuer to Cross-App-Access grants so its other signed JWTs cannot be\nredeemed on the credential-free plain path; set {jwt_bearer} to refuse\nID-JAG. Listing id_jag explicitly requires this AS's issuer to be\naccepted: AcceptedAudiences, when set, must include it, and when empty\nthe issuer must not also be an allowed audience. wag is opt-in only and\nnever part of the default; listing it triggers the same issuer-audience\nrule, and listing it together with jwt_bearer requires an empty\nAcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require\naccepted_assertion_types of exactly [wag]. A policy that lists wag must set\nexactly one of TenantClaim and SingleTenantIssuer. See\ndocs/arch/17-token-exchange-delegation.md.",
+                        "items": {
+                            "enum": [
+                                "jwt_bearer",
+                                "id_jag",
+                                "wag"
+                            ],
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
                     "accepted_audiences": {
-                        "description": "AcceptedAudiences is the set of \"this AS\" identity strings an\nassertion's \"aud\" claim must intersect — e.g. to support migrating\nthis server's issuer/token-endpoint URL, or exposing it under more\nthan one valid name. Each value uniquely identifies this\nauthorization server for this grant; it is NOT a resource/API\nidentifier — a bare resource audience is deliberately not accepted\nhere, that would let any RFC 8707 resource-scoped token satisfy the\ngrant instead of only tokens minted for this AS. Defaults to\n[tokenEndpoint] when empty, preserving prior exact-match behavior.",
+                        "description": "AcceptedAudiences is the set of \"this AS\" identity strings an\nassertion's \"aud\" claim must intersect — e.g. to support migrating\nthis server's issuer/token-endpoint URL, or exposing it under more\nthan one valid name. Each value uniquely identifies this\nauthorization server for this grant; it is NOT a resource/API\nidentifier — a bare resource audience is deliberately not accepted\nhere, that would let any RFC 8707 resource-scoped token satisfy the\ngrant instead of only tokens minted for this AS. When empty, the plain\nJWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG\ngrants accept the token endpoint and this server's issuer identifier,\nunless the issuer is also an allowed resource audience. A configured\nlist replaces those defaults for every enabled assertion form, plain\nincluded, and must be empty when both jwt_bearer and wag are listed.\nThe plain JWT-bearer grant accepts a multi-valued \"aud\" when one value\nmatches; the ID-JAG and WAG grants refuse any \"aud\" array with more\nthan one value.",
                         "items": {
                             "type": "string"
                         },
@@ -5708,12 +6028,19 @@ const docTemplate = `{
                     "max_assertion_age": {
                         "type": "string"
                     },
+                    "single_tenant_issuer": {
+                        "description": "SingleTenantIssuer states that the issuer signs WAGs for this server's\ntenant only, so no claim is required. It changes no redemption behaviour.",
+                        "type": "boolean"
+                    },
                     "subject_bindings": {
                         "items": {
                             "$ref": "#/components/schemas/tokenexchange.JWTBearerSubjectBinding"
                         },
                         "type": "array",
                         "uniqueItems": false
+                    },
+                    "tenant_claim": {
+                        "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
                     }
                 },
                 "type": "object"
@@ -5721,6 +6048,17 @@ const docTemplate = `{
             "tokenexchange.JWTBearerSubjectBinding": {
                 "properties": {
                     "allowed_resources": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
+                    "claim": {
+                        "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
                         "items": {
                             "type": "string"
                         },
@@ -5740,7 +6078,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "actor_matcher": {
-                        "description": "ActorMatcher is an admin-authored CEL expression evaluated against the\ncomplete signature-verified JWT claims map as \"claims\". A true result\nauthorizes delegation alongside AllowedActors; a syntax or type error\nfails configuration validation. An expression that compiles but does\nnot return bool is NOT caught at that point, though — it compiles\nsuccessfully and is only rejected the first time it is evaluated\nagainst a real token, denying that token (and every one after it, since\nthe expression will never return bool). Any other runtime evaluation\nerror denies the token the same way.",
+                        "description": "ActorMatcher is a CEL expression evaluated against the complete\nsignature-verified JWT claims map as \"claims\". A true result\nauthorizes delegation alongside AllowedActors. A syntax or type error\nfails configuration validation, as does an expression outside the\nshape rules described in docs/arch/17-token-exchange-delegation.md\n(macros range only over claims fields, no empty [] or {} literals,\nnesting at most 24 levels deep). An expression that\ncompiles but does not return bool is NOT caught at that point,\nthough — it compiles successfully and is only rejected the first time\nit is evaluated against a real token, denying that token (and every\none after it, since the expression will never return bool). Any other\nruntime evaluation error denies the token the same way.",
                         "type": "string"
                     },
                     "allow_may_act": {
@@ -5814,7 +6152,7 @@ const docTemplate = `{
                 "description": "PerUser token bucket configuration for this tool.\n+optional",
                 "properties": {
                     "maxTokens": {
-                        "description": "MaxTokens is the maximum number of tokens (bucket capacity).\nThis is also the burst size: the maximum number of requests that can be served\ninstantaneously before the bucket is depleted.\n+kubebuilder:validation:Required\n+kubebuilder:validation:Minimum=1",
+                        "description": "MaxTokens is the maximum number of tokens (bucket capacity).\nThis is also the burst size: the maximum number of requests that can be served\ninstantaneously before the bucket is depleted.\n+kubebuilder:validation:Required\n+kubebuilder:validation:Minimum=1\n+kubebuilder:validation:Maximum=2147483647",
                         "type": "integer"
                     },
                     "refillPeriod": {
@@ -5963,7 +6301,7 @@ const docTemplate = `{
                 "type": "object"
             },
             "v1.Duration": {
-                "description": "RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.\nThe effective refill rate is maxTokens / refillPeriod tokens per second.\nFormat: Go duration string (e.g., \"1m0s\", \"30s\", \"1h0m0s\").\n+kubebuilder:validation:Required",
+                "description": "RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.\nThe effective refill rate is maxTokens / refillPeriod tokens per second.\nFormat: Go duration string (e.g., \"1m0s\", \"30s\", \"1h0m0s\").\n+kubebuilder:validation:Required\n+kubebuilder:validation:Type=string\n+kubebuilder:validation:Pattern=` + "`" + `^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$` + "`" + `\n+kubebuilder:validation:XValidation:rule=\"duration(self) \u003e duration('0s')\",message=\"refillPeriod must be a positive duration\"",
                 "type": "object"
             },
             "v1beta1.RateLimitConfig": {
@@ -6760,6 +7098,16 @@ const docTemplate = `{
                         },
                         "description": "Bad Request"
                     },
+                    "409": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict"
+                    },
                     "500": {
                         "content": {
                             "application/json": {
@@ -6810,10 +7158,10 @@ const docTemplate = `{
         },
         "/api/v1beta/plugins/builds/{tag}": {
             "delete": {
-                "description": "Remove a locally-built OCI plugin artifact and its blobs from the local store",
+                "description": "Remove a locally-built OCI plugin artifact and its blobs from the local store.\nThe path parameter may contain slashes (e.g. org/plugin:v1), matched via wildcard route /builds/*.",
                 "parameters": [
                     {
-                        "description": "Artifact tag",
+                        "description": "Artifact tag or reference (may contain '/')",
                         "in": "path",
                         "name": "tag",
                         "required": true,
@@ -6832,6 +7180,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "No Content"
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Bad Request"
                     },
                     "404": {
                         "content": {
@@ -6904,6 +7262,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Unauthorized (registry refused credentials)"
+                    },
+                    "403": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Forbidden (browser request from another site, per Sec-Fetch-Site)"
                     },
                     "404": {
                         "content": {
@@ -8467,7 +8835,17 @@ const docTemplate = `{
                                 }
                             }
                         },
-                        "description": "Conflict"
+                        "description": "Conflict (unmanaged directory, or skill installed from a different source)"
+                    },
+                    "422": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Unprocessable Entity (invalid skill name or content)"
                     },
                     "429": {
                         "content": {
@@ -8560,6 +8938,16 @@ const docTemplate = `{
                         },
                         "description": "Bad Request"
                     },
+                    "409": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict"
+                    },
                     "500": {
                         "content": {
                             "application/json": {
@@ -8610,10 +8998,10 @@ const docTemplate = `{
         },
         "/api/v1beta/skills/builds/{tag}": {
             "delete": {
-                "description": "Remove a locally-built OCI skill artifact and its blobs from the local store",
+                "description": "Remove a locally-built OCI skill artifact and its blobs from the local store.\nThe path parameter may contain slashes (e.g. org/skill:v1), matched via wildcard route /builds/*.",
                 "parameters": [
                     {
-                        "description": "Artifact tag",
+                        "description": "Artifact tag or reference (may contain '/')",
                         "in": "path",
                         "name": "tag",
                         "required": true,
@@ -8632,6 +9020,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "No Content"
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Bad Request"
                     },
                     "404": {
                         "content": {
@@ -8704,6 +9102,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Unauthorized (registry refused credentials)"
+                    },
+                    "403": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Forbidden (browser request from another site, per Sec-Fetch-Site)"
                     },
                     "404": {
                         "content": {
