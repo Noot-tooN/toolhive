@@ -14,6 +14,32 @@ permissions: {}
 concurrency: stable-toolhive-release
 
 jobs:
+  # Refresh only this public fork's schedule, even when the merge job fails.
+  # Keep Actions write access separate from repository and PR write access.
+  keepalive:
+    if: >-
+      github.repository == 'Noot-tooN/toolhive' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || inputs.preview == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Refresh the active release sync schedule
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          workflow="repos/$GITHUB_REPOSITORY/actions/workflows/sync-stable-release.yml"
+          state=$(gh api "$workflow" --jq .state)
+          if [[ $state != active ]]; then
+            echo "Leaving the disabled workflow unchanged."
+            exit 0
+          fi
+          gh api --method PUT "$workflow/enable"
+          echo "GitHub accepted the schedule refresh." >> "$GITHUB_STEP_SUMMARY"
+
   sync:
     if: github.repository == 'Noot-tooN/toolhive' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
