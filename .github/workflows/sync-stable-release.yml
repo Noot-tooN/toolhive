@@ -1,0 +1,135 @@
+name: Sync stable ToolHive releases
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Test the merge without pushing or opening a pull request
+        type: boolean
+        default: true
+
+permissions: {}
+concurrency: stable-toolhive-release
+
+jobs:
+  sync:
+    if: github.repository == 'Noot-tooN/toolhive' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # Work exclusively with Git objects. Never check out or run release code.
+      - name: Merge the latest stable release or report conflicts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLY: ${{ github.event_name == 'schedule' || inputs.preview == false }}
+        run: |
+          set -euo pipefail
+          fork=Noot-tooN/toolhive
+          upstream=stacklok/toolhive
+          base=codex/bitwarden-local-oauth
+          remote="https://github.com/$fork.git"
+          tag=$(gh api "repos/$upstream/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected release tag"; exit 1; }
+          sha=$(gh api "repos/$upstream/commits/refs/tags/$tag" --jq 'select(.commit.verification.verified) | .sha')
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "Unverified release commit"; exit 1; }
+          current=$(gh api "repos/$fork/git/ref/heads/$base" --jq .object.sha)
+          [[ $current =~ ^[0-9a-f]{40}$ ]]
+          status=$(gh api "repos/$fork/compare/$current...$sha?per_page=1" --jq .status)
+          case "$status" in
+            behind|identical) echo "$base already includes $tag"; exit 0 ;;
+            ahead|diverged) ;;
+            *) echo "Could not compare histories"; exit 1 ;;
+          esac
+
+          cd "$(mktemp -d)"
+          git init -q -b scratch
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch -q --no-tags "$remote" "refs/heads/$base:refs/heads/custom"
+          git fetch -q --no-tags "https://github.com/$upstream.git" "refs/tags/$tag:refs/tags/$tag"
+          [[ $(git rev-parse custom) == "$current" && $(git rev-parse "$tag^{commit}") == "$sha" ]]
+          version=$(git show "$current:VERSION")
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && v$(git show "$sha:VERSION") == "$tag" ]]
+          if [[ $tag == "v$version" ]] || ! printf '%s\n' "v$version" "$tag" | sort -VC; then
+            echo "Unexpected release history for $tag against v$version"
+            exit 1
+          fi
+
+          # Keep the fork's workflows and local actions. Importing upstream publishing
+          # jobs is a separate decision and requires workflow write permission.
+          git read-tree "$sha"
+          git restore --staged --source="$current" -- .github/workflows .github/actions
+          source=$(git commit-tree "$(git write-tree)" -p "$sha" -m "Keep fork workflows for $tag")
+          if tree=$(git merge-tree --write-tree --no-messages "$current" "$source"); then
+            # Link the unmodified release directly into the fork's history.
+            candidate=$(git commit-tree "$tree" -p "$current" -p "$sha" -m "Merge ToolHive $tag into the Bitwarden fork")
+            target=$base
+            echo "Clean merge of $tag into $base"
+          else
+            result=$?
+            [[ $result == 1 ]] || exit "$result"
+            candidate=$source
+            target=sync/upstream-$tag
+            echo "Conflicts merging $tag into $base. Manual resolution required."
+          fi
+          git diff --exit-code --quiet "$current" "$candidate" -- .github/workflows .github/actions
+          [[ $(git show "$candidate:VERSION") == "${tag#v}" ]]
+          if [[ $APPLY != true ]]; then
+            echo "Preview only. Would push to $target."
+            exit 0
+          fi
+
+          # Never force a branch update or overwrite manual conflict resolution.
+          push_commit() {
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push "$remote" "$candidate:refs/heads/$target"
+          }
+          [[ $(gh api "repos/$fork/git/ref/heads/$base" --jq .object.sha) == "$current" ]]
+          if [[ $target == "$base" ]]; then
+            push_commit
+            echo "Merged $tag at $candidate" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          existing=$(gh api "repos/$fork/pulls?state=all&base=$base&head=Noot-tooN:$target" --jq '.[0].html_url // empty')
+          if [[ -n $existing ]]; then
+            echo "::warning::Conflicts already reported at $existing"
+            exit 0
+          fi
+          # Recover if the previous run pushed a branch but failed to open a PR.
+          ref=$(git ls-remote --heads "$remote" "refs/heads/$target" | cut -f1)
+          if [[ -z $ref ]]; then
+            push_commit
+          else
+            git fetch -q --no-tags "$remote" "refs/heads/$target"
+            [[ $(git rev-list -1 --parents FETCH_HEAD) == "$ref $sha" ]]
+            git diff --quiet "$ref" "$source"
+          fi
+          body=$(cat <<EOF
+          ## Summary
+          The custom branch conflicts with [ToolHive $tag](https://github.com/$upstream/releases/tag/$tag).
+          Resolve the conflicts here to include $sha and retain the fork's changes.
+
+          ## Type of change
+          - [x] Dependency update
+
+          ## Test plan
+          - [x] Verified the release commit and VERSION and attempted a Git merge.
+          - [ ] Test the resolved tree with **task build** and **task test**.
+          - [ ] Check Bitwarden and non-interactive startup before deployment.
+
+          ## Special notes for reviewers
+          Keep the fork's workflows and local actions. Use a merge commit to preserve release ancestry.
+          EOF
+          )
+          url=$(gh api "repos/$fork/pulls" -f base="$base" -f head="$target" \
+            -f title="Resolve ToolHive $tag merge conflicts" -f body="$body" --jq .html_url)
+          echo "Resolve $tag conflicts at $url" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Manual resolution required at $url"
+          exit 1
